@@ -1,4 +1,4 @@
-# rvs: High-Performance Binary Analysis, Dynamic RE, Debugging & Instrumentation Engine
+# rvs — Binary Analysis, Dynamic RE, Debugging & Instrumentation Engine
 
 [![Version](https://img.shields.io/badge/version-v0.4.4-blue.svg)](Cargo.toml)
 [![Rust](https://img.shields.io/badge/rust-2021_edition-orange.svg)](https://www.rust-lang.org)
@@ -6,112 +6,91 @@
 [![MCP](https://img.shields.io/badge/protocol-MCP_Compliant-purple.svg)](https://modelcontextprotocol.io/)
 [![License](https://img.shields.io/badge/license-GPL--3.0-green.svg)](LICENSE)
 
-`rvs` (Reverse Visual Static/Dynamic Engine) is a systems-level binary analysis, instruction-level dynamic emulation, native interactive debugging, live runtime instrumentation (`r2frida`), Android APK reverse engineering, and deterministic binary patching engine. It is engineered as high-throughput, machine-readable infrastructure for autonomous AI coding agents (Google Antigravity, Claude Code, Cursor, Gemini CLI) and security researchers.
+`rvs` is a systems-level binary analysis, instruction-level dynamic emulation, native
+interactive debugging, live runtime instrumentation (`r2frida`), Android APK reverse
+engineering, and deterministic binary patching engine. It is built as
+machine-readable infrastructure for autonomous AI coding agents (Antigravity, Claude
+Code, Cursor, OpenCode) and security researchers.
 
 ---
 
-## Quick Installation
+## Installation
 
-### 1. Automated Setup
-Clone the repository and run the automated installer:
 ```bash
 git clone https://github.com/Anhdeface/rvs.git
 cd rvs
-./install.sh
+./install.sh          # Linux / macOS
 ```
-The installer checks prerequisites, compiles the `rvs` binary, sets up shell symlinks (`~/.local/bin/rvs`), extracts MCP tool schemas, and registers the server with detected AI agent environments.
-
-### 1b. Windows Setup (PowerShell)
-
-On Windows, use the native PowerShell installer instead of `install.sh`:
 
 ```powershell
 git clone https://github.com/Anhdeface/rvs.git
 cd rvs
-.\install.ps1              # interactive menu
-.\install.ps1 -Diagnostics # environment report only (no changes)
-.\install.ps1 -Setup       # non-interactive agent setup
-.\install.ps1 -Update      # review and sync with GitHub after confirmation
-.\install.ps1 -Uninstall   # remove MCP entries and skills
+.\install.ps1         # Windows
 ```
 
-The script performs the same steps as `install.sh`: dependency pre-flight checks
-(Python 3.9+, Java JDK, Apktool, radare2, Git, jq, Cargo), builds `rvs.exe`,
-exports MCP tool schemas, and registers the server with the detected agents
-(Cursor `~/.cursor/mcp.json`, Antigravity `~/.gemini/config/mcp_config.json`,
-Claude Desktop/Code, OpenCode `~/.config/opencode/opencode.json`). The
-`SKILL.md` definition is attached to each configured agent by default.
+The installer checks prerequisites, builds the `rvs` binary, installs a CLI shim
+(`~/.local/bin/rvs`), exports MCP tool schemas, registers the server with the detected
+AI agents, and attaches `SKILL.md` to each one.
 
-Both installers share the same toolchain and the same JSON layout, so the
-generated configuration files are interchangeable between the two.
+**Requirements:** Python 3.9+, Git and jq are required. Java, Apktool, radare2 and Cargo
+are optional and unlock the corresponding features. Run `./install.sh --diagnostics` or
+`.\install.ps1 -Diagnostics` to see what is present on your machine.
 
-**The installer never downloads third-party tools.** Missing optional tools are
-only reported with manual setup instructions — it is up to you to fetch them.
-The only download it performs is the project's own pre-built `rvs` binary from
-its GitHub release, falling back to a local `cargo build` when unavailable.
+The installer **never downloads third-party tools**; missing optional ones are only
+reported with manual setup instructions. The only download it performs is the project's
+own pre-built `rvs` binary from its GitHub release, falling back to a local
+`cargo build`.
 
-#### Staying in sync with `git pull`
+#### Keeping the skill in sync with `git pull`
 
-Windows has no symlinks without administrator rights, so the PowerShell
-installer attaches `SKILL.md` with a **live link** instead of a copy:
+The attached `SKILL.md` is a live link, not a copy, so it always reflects the current
+repository content after a `git pull`. On Windows the installer first tries a file
+symlink and falls back to an NTFS junction (no elevation required).
 
-1. A file symlink is attempted first (exact parity with `install.sh`).
-2. When that is unavailable — Developer Mode off, or a non-elevated shell —
-   it falls back to an **NTFS junction** pointing at the repository root.
-   Junctions need no elevation and always resolve to the current repository
-   content, so the attached skill never goes stale after a `git pull`.
+Rebuilding the binary is always an explicit action — use the installer's
+`Manage rvs CLI` menu, or re-run the installer after a `git pull`. The installer never
+rebuilds in the background and never leaves background processes running on your
+machine.
 
-The compiled binary is a build artifact and cannot be linked. Rebuilding it is
-always an explicit action: use menu option 2 (`Manage rvs CLI` → `Rebuild
-binary`) or `.\install.ps1 -Update` after a `git pull`. The installer never
-rebuilds the binary in the background and never leaves any background process
-running on your machine.
+#### Optional: Apktool
 
-The `rvs` CLI itself is installed as a shim at `~/.local/bin/rvs.cmd` that
-points at `target/release/rvs.exe`, so it always runs the current build.
+`rvs apk unpack` falls back to the pure-Rust engine without Apktool, but the Apktool
+path yields richer smali and resource output. Install it manually from
+[iBotPeaches/Apktool releases](https://github.com/iBotPeaches/Apktool/releases), then
+point the engine at it:
 
-### Apktool (optional, for `rvs apk unpack`)
-
-`rvs apk unpack` falls back to the pure-Rust engine when Apktool is absent, but
-the Apktool path yields richer smali and resource output. To install it manually:
-
-1. Download the standalone JAR from
-   [iBotPeaches/Apktool releases](https://github.com/iBotPeaches/Apktool/releases).
-2. Copy it to any directory of your choice.
-3. Point the engine at it (either variable works):
-   ```powershell
-   setx APKTOOL_JAR "<tools>\apktool\apktool.jar"
-   setx APKTOOL_PATH "<tools>\apktool\apktool.cmd"
-   ```
-   Alternatively drop the JAR next to the engine: `<repo>\apktool.jar`.
-
-Manual MCP entry on Windows — note that `python` is used instead of `python3`,
-and paths use Windows separators:
-
-```json
-{
-  "mcpServers": {
-    "rvs": {
-      "command": "python",
-      "args": ["C:\\path\\to\\rvs\\rvs_agent_harness.py", "--mcp"]
-    }
-  }
-}
+```powershell
+setx APKTOOL_JAR "<tools>\apktool\apktool.jar"
 ```
 
-**Windows notes:**
-- The binary is named `rvs.exe`; `rvs` commands in the catalog below work identically.
-- `apktool` may be a `.jar`; `rvs` locates it via `PATH`, `JAVA_HOME`, or the
-  well-known install directories under `%USERPROFILE%`.
-- The `rvs dynamic debug ...` family (ptrace-based) is Linux-only. On Windows use
-  the `rvs frida ...` (r2frida) tools for live debugging instead.
-- Tests that execute Linux ELF binaries are skipped automatically on Windows;
-  the rest of the suite runs unchanged.
+Alternatively drop the JAR next to the engine: `<repo>\apktool.jar`.
 
-### 2. AI Agent MCP Configuration
+#### Platform notes
 
-#### Google Antigravity
-The installer automatically configures `~/.gemini/config/mcp_config.json` and copies schemas. Manual entry:
+- The binary is `rvs.exe` on Windows; all commands behave identically.
+- `apktool` may be a `.jar`; `rvs` locates it via `PATH`, `JAVA_HOME`, `APKTOOL_JAR`,
+  `APKTOOL_PATH`, or the well-known directories under `%USERPROFILE%`.
+- `rvs dynamic debug ...` (ptrace) is **Linux-only**. On Windows use the
+  `rvs frida ...` tools for live debugging.
+- Tests that execute Linux ELF binaries are skipped automatically on Windows.
+
+---
+
+## MCP Configuration
+
+The installer writes these files for you:
+
+| Agent | Config path | Server key |
+|:---|:---|:---|
+| Antigravity | `~/.gemini/config/mcp_config.json` | `mcpServers` |
+| Claude Desktop | `~/.config/Claude/claude_desktop_config.json` | `mcpServers` |
+| Claude Code | via `claude mcp add` | `mcpServers` |
+| Cursor | `~/.cursor/mcp.json` | `mcpServers` |
+| OpenCode | `~/.config/opencode/opencode.json` | `mcp.servers` |
+
+Manual entry looks like this (use `python3` on Linux/macOS, `python` on Windows, and
+Windows path separators):
+
 ```json
 {
   "mcpServers": {
@@ -123,24 +102,8 @@ The installer automatically configures `~/.gemini/config/mcp_config.json` and co
 }
 ```
 
-#### Claude Desktop & Claude Code CLI
-```bash
-claude mcp add rvs -- python3 /absolute/path/to/rvs/rvs_agent_harness.py --mcp
-```
+OpenCode uses the nested form instead:
 
-#### Cursor IDE (`~/.cursor/mcp.json` or project `.cursor/mcp.json`)
-```json
-{
-  "mcpServers": {
-    "rvs": {
-      "command": "python3",
-      "args": ["/absolute/path/to/rvs/rvs_agent_harness.py", "--mcp"]
-    }
-  }
-}
-```
-
-#### OpenCode (`~/.config/opencode/opencode.json`)
 ```json
 {
   "mcp": {
@@ -156,9 +119,9 @@ claude mcp add rvs -- python3 /absolute/path/to/rvs/rvs_agent_harness.py --mcp
 
 ---
 
-## Supported Tooling Catalog (50 Canonical Tools)
+## Tooling Catalog (50 tools)
 
-The engine provides 50 canonical tools accessible via MCP JSON-RPC 2.0 stdio and the `rvs` CLI:
+All tools are reachable over MCP JSON-RPC 2.0 stdio and through the `rvs` CLI.
 
 ### 1. Reconnaissance & Static Metadata (4 tools)
 | Tool Name | Parameters | Description | CLI Equivalent |
@@ -184,7 +147,7 @@ The engine provides 50 canonical tools accessible via MCP JSON-RPC 2.0 stdio and
 | `rvs_dynamic_trace` | `file, target, steps, reg_set, compact` | Instruction execution trace emitting modified register diffs. | `rvs -f <file> dynamic trace <target>` |
 | `rvs_dynamic_step` | `file, target, count, reg_set, compact` | Single-step N instructions advancing the program counter. | `rvs -f <file> dynamic step <target>` |
 
-### 4. Native Interactive Debugging (ptrace) (9 tools)
+### 4. Native Interactive Debugging (ptrace, Linux-only) (9 tools)
 | Tool Name | Parameters | Description | CLI Equivalent |
 |:---|:---|:---|:---|
 | `rvs_debug_spawn` | `file, args, stdin, no_aslr, compact` | Spawn executable under managed debugger session. | `rvs dynamic debug spawn <file>` |
@@ -216,7 +179,7 @@ The engine provides 50 canonical tools accessible via MCP JSON-RPC 2.0 stdio and
 | `rvs_frida_mem_read` | `target, addr, len, compact` | Read raw bytes from live process memory. | `rvs frida mem-read -t <target> -A <addr>` |
 | `rvs_frida_mem_write` | `target, addr, data, protect, compact` | Live patch memory bytes in running process. | `rvs frida mem-write -t <target> -A <addr> -d <data>` |
 
-### 6. Binary Patching & Composite Agent Workflows (8 tools)
+### 6. Binary Patching & Composite Workflows (8 tools)
 | Tool Name | Parameters | Description | CLI Equivalent |
 |:---|:---|:---|:---|
 | `rvs_patch_instruction` | `file, addr, assembly, nop_bytes, backup` | Patch assembly instruction or write NOP sled with backup. | `rvs -f <file> patch instruction --addr <addr> --assembly <asm>` |
@@ -240,74 +203,63 @@ The engine provides 50 canonical tools accessible via MCP JSON-RPC 2.0 stdio and
 
 ---
 
-## Practical CLI Usage Guide
+## CLI Examples
 
-### 1. Native Binary Analysis
+### Native binary analysis
 ```bash
-# General triage of binary mitigations and complexity
+# Triage mitigations and function complexity
 rvs -f ./crackme -c agent triage
 
-# Decompile key validation routine
+# Decompile a validation routine and trace its decision gate
 rvs -f ./crackme -c agent decompile sym.validate_key
-
-# Trace decision gate branching
 rvs -f ./crackme -c agent flow sym.validate_key
 
-# Emulate execution with ESIL VM
+# Emulate with the ESIL VM
 rvs -f ./crackme -c dynamic emulate sym.validate_key --steps 50 --reg rdi=0x1337
 
-# Apply instruction patch with automated backup (.bak)
+# Patch an instruction (writes a .bak backup)
 rvs -f ./crackme patch instruction --addr 0x1180 --assembly "jmp 0x1195" --backup
 ```
 
-### 2. Android APK Analysis
+### Android APK analysis
 ```bash
-# Package overview & multi-language detection (Java, C/C++, Flutter, React Native)
+# Package overview and multi-language detection
 rvs apk inspect app.apk -c
 
-# Unpack APK into structured directory (manifest, resources, smali, assets, lib)
+# Unpack into a structured directory
 rvs apk unpack app.apk --output ./unpacked_app
-rvs apk unpack app.apk -o ./unpacked_app --force
-rvs apk unpack app.apk -o ./unpacked_app --no-java
 
-# Extract permissions, components, and SDK limits from AndroidManifest.xml
-rvs apk manifest app.apk -c
-
-# Search classes, disassemble Dalvik bytecode, and format Smali
+# Search classes, disassemble Dalvik bytecode, format Smali
 rvs apk dex app.apk --class "MainActivity" --disasm --smali -c
 
-# Analyze native libraries and JNI entry points for arm64-v8a
+# Native libraries and JNI entry points for arm64-v8a
 rvs apk so app.apk --abi arm64-v8a --xrefs -c
 
-# List resources and extract specific assets
-rvs apk resources app.apk --list
-rvs apk resources app.apk --extract "assets/app_config.json"
-
-# Verify APK signing block and certificate fingerprints
+# Verify signing block and certificate fingerprints
 rvs apk signature app.apk --verify -c
 ```
 
-### 3. Native Debugging & Live Instrumentation
+### Debugging & live instrumentation
 ```bash
-# Spawn binary under managed ptrace debugger
+# ptrace debugger session (Linux)
 rvs dynamic debug spawn ./crackme
 rvs dynamic debug bp <SESSION_ID> 0x1180 --action add
 rvs dynamic debug continue <SESSION_ID>
-rvs dynamic debug registers <SESSION_ID>
-rvs dynamic debug kill <SESSION_ID>
 
-# Live Frida hook on running process
+# Live Frida hook (cross-platform)
 rvs frida hook -t 1234 -A 0x1140 --format "iz"
 rvs frida hook-return -t 1234 -A 0x1140 --retval 1
 ```
 
+Global flags: `-f/--file`, `-c/--compact` (agent-optimized JSON, ~60–75% smaller),
+`--format` (`json`, `agent`, `jsonl`, `markdown`, `ascii`, `tree`, `dot`, `mermaid`),
+`--arch`, `--bits`, `--timeout`, `--pretty`, `--quiet`.
+
 ---
 
-## Exit Code Taxonomy
+## Exit Codes
 
-All commands and MCP responses adhere to a deterministic machine-readable exit hierarchy:
-
-| Exit Code | Identifier | Meaning | Remediation Action |
+| Exit Code | Identifier | Meaning | Remediation |
 |:---:|:---|:---|:---|
 | `0` | `SUCCESS` | Operation finished successfully. | None required. |
 | `1` | `INVALID_ARGUMENT` | Malformed CLI arguments, invalid hex syntax, or missing arguments. | Verify `0x` hex prefixes, instruction syntax, or required flags. |
@@ -321,4 +273,4 @@ All commands and MCP responses adhere to a deterministic machine-readable exit h
 
 ## License
 
-This project is licensed under the GNU General Public License v3.0 ([GPL-3.0](LICENSE)).
+GNU General Public License v3.0 — see [LICENSE](LICENSE).
