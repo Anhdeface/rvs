@@ -38,8 +38,11 @@ are optional and unlock the corresponding features. Run `./install.sh --diagnost
 
 The installer **never downloads third-party tools**; missing optional ones are only
 reported with manual setup instructions. The only download it performs is the project's
-own pre-built `rvs` binary from its GitHub release, falling back to a local
-`cargo build`.
+own pre-built `rvs` binary from its GitHub release (SHA256-verified), falling back to a
+local `cargo build` when the release asset is unavailable.
+
+Pre-built binaries are published for Linux (x86_64, aarch64), macOS (arm64, x86_64)
+and Windows (x86_64, arm64) with every release.
 
 #### Keeping the skill in sync with `git pull`
 
@@ -51,6 +54,9 @@ Rebuilding the binary is always an explicit action — use the installer's
 `Manage rvs CLI` menu, or re-run the installer after a `git pull`. The installer never
 rebuilds in the background and never leaves background processes running on your
 machine.
+
+The CLI shim lives at `~/.local/bin/rvs` (`rvs.cmd` on Windows); the installer adds that
+directory to your user `PATH` so `rvs` works from anywhere.
 
 #### Optional: Apktool
 

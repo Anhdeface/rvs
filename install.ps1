@@ -394,6 +394,12 @@ function Show-Diagnostics {
 # 2. Binary build & CLI shim
 # -----------------------------------------------------------------------------
 function Get-ReleaseBinaryName {
+    <#
+        Maps the current architecture onto the published asset name.
+
+        The naming follows install.sh so both installers pull from the same
+        release layout.
+    #>
     $arch = $env:PROCESSOR_ARCHITECTURE
     if ($arch -match 'ARM64') { return 'rvs-windows-arm64.exe' }
     return 'rvs-windows-x86_64.exe'
@@ -402,18 +408,44 @@ function Get-ReleaseBinaryName {
 function Install-PrebuiltBinary {
     <#
         Downloads the published Windows binary from the project's own GitHub
-        release. Third-party tools are never downloaded. Returns $true on success.
+        release and verifies its SHA256 checksum before installing it.
+        Third-party tools are never downloaded. Returns $true on success.
     #>
     $asset = Get-ReleaseBinaryName
-    $url = "https://github.com/$ReleaseRepo/releases/latest/download/$asset"
+    if (-not $asset) { return $false }
+    $baseUrl = "https://github.com/$ReleaseRepo/releases/latest/download"
+    $url = "$baseUrl/$asset"
     $tmp = Join-Path $env:TEMP "$asset.download"
+    $shaTmp = "$tmp.sha256"
+
     try {
         Write-Info "Downloading pre-built binary ($asset)..."
         Invoke-WebRequest -Uri $url -OutFile $tmp -UseBasicParsing -TimeoutSec 60 -ErrorAction Stop
     } catch {
         Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+        Write-Warn "Pre-built binary not available ($asset). Falling back to a local build."
         return $false
     }
+
+    # Supply-chain check: verify the published SHA256 when it is published.
+    # Mirrors the checksum verification in install.sh.
+    try {
+        Invoke-WebRequest -Uri "$url.sha256" -OutFile $shaTmp -UseBasicParsing -TimeoutSec 20 -ErrorAction Stop
+        $expected = ((Get-Content $shaTmp -Raw).Trim() -split '\s+')[0]
+        $actual = (Get-FileHash -Path $tmp -Algorithm SHA256).Hash.ToLower()
+        if ($expected -and $actual -and $expected.ToLower() -ne $actual) {
+            Write-Err "Checksum mismatch for $asset. Download discarded."
+            Remove-Item $tmp, $shaTmp -Force -ErrorAction SilentlyContinue
+            return $false
+        }
+        Write-Success 'Checksum verified.'
+    } catch {
+        # No checksum published: the binary is still the official release asset.
+        Write-Warn 'No SHA256 published for this asset; skipping checksum verification.'
+    } finally {
+        Remove-Item $shaTmp -Force -ErrorAction SilentlyContinue
+    }
+
     $releaseDir = Join-Path $RepoDir 'target\release'
     if (-not (Test-Path $releaseDir)) { New-Item -ItemType Directory -Force -Path $releaseDir | Out-Null }
     Move-Item $tmp $RvsBin -Force
@@ -457,9 +489,21 @@ function Install-RvsCliShim {
     $shim = "@echo off`r`n`"$RvsBin`" %*`r`n"
     Set-Content -Path $RvsShim -Value $shim -Encoding ASCII
     Write-Success "CLI shim installed: $RvsShim"
+
+    # Make the shim callable from anywhere by adding the directory to the
+    # user PATH. The change only affects newly started processes.
     $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-    if ($userPath -notlike "*$LocalBinDir*") {
-        Write-Info "Add $LocalBinDir to your user PATH to call 'rvs' from anywhere."
+    $entries = @()
+    if ($userPath) { $entries = $userPath -split ';' | Where-Object { $_ -ne '' } }
+    if ($entries -notcontains $LocalBinDir) {
+        try {
+            [Environment]::SetEnvironmentVariable('Path', (($entries + $LocalBinDir) -join ';'), 'User')
+            Write-Success "Added $LocalBinDir to your user PATH."
+            Write-Info 'Open a new terminal for the `rvs` command to become available.'
+        } catch {
+            Write-Warn "Could not update the user PATH automatically."
+            Write-Host "  Add this entry manually: $LocalBinDir"
+        }
     }
     return $true
 }
@@ -1020,7 +1064,7 @@ function Update-Repository {
         if ($LASTEXITCODE -ne 0) {
             & git fetch --tags origin -q 2>$null
         }
-        Build-RvsBinary -Force:$Force
+        Build-RvsBinary -Force:$Force | Out-Null
         Install-RvsCliShim | Out-Null
         if (Test-Path (Join-Path (Get-HomeDirectory) '.gemini\antigravity-cli\mcp\rvs')) {
             Export-AntigravityTools
@@ -1222,7 +1266,7 @@ function Show-RvsCliMenu {
         $choice = Read-Host 'Select [0-3]'
         switch ($choice) {
             '1' {
-                Build-RvsBinary -Force:$Force
+                Build-RvsBinary -Force:$Force | Out-Null
                 Install-RvsCliShim | Out-Null
             }
             '2' {

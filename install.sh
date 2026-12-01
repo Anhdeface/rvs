@@ -451,7 +451,8 @@ download_prebuilt_binary() {
     local temp_bin="$REPO_DIR/target/release/rvs.tmp.$$"
 
     if run_with_timeout 10 curl -fsSL -o "$temp_bin" "$download_url" 2>/dev/null; then
-        # Optional Supply-chain integrity check: verify SHA256 if available
+        # Supply-chain integrity check: verify SHA256 when the release
+        # publishes it alongside the binary.
         local temp_sha="${temp_bin}.sha256"
         if run_with_timeout 5 curl -fsSL -o "$temp_sha" "$checksum_url" 2>/dev/null; then
             local expected_hash actual_hash
@@ -469,6 +470,11 @@ download_prebuilt_binary() {
                 return 1
             fi
             info "Checksum verified."
+        else
+            # No checksum published for this asset; the binary is still the
+            # official release artifact.
+            rm -f "$temp_sha"
+            warn "No SHA256 published for $os_arch; skipping checksum verification."
         fi
 
         mv -f "$temp_bin" "$RVS_BIN"
@@ -508,8 +514,33 @@ setup_terminal_shortcut() {
         mkdir -p "$HOME/.local/bin"
         ln -sfn "$RVS_BIN" "$HOME/.local/bin/rvs"
         success "Linked $HOME/.local/bin/rvs -> $RVS_BIN"
+        ensure_local_bin_in_path
     else
         warn "Binary not found at $RVS_BIN. Skipping shortcut."
+    fi
+}
+
+ensure_local_bin_in_path() {
+    # Make the CLI reachable from anywhere. Most distributions already ship a
+    # ~/.profile entry for ~/.local/bin, so this is usually a no-op.
+    local profile="$HOME/.profile"
+    if [[ ":${PATH:-}:" == *":$HOME/.local/bin:"* ]]; then
+        return 0
+    fi
+
+    local rc_file=""
+    for candidate in "$HOME/.bashrc" "$HOME/.zshrc" "$profile"; do
+        [[ -f "$candidate" ]] && { rc_file="$candidate"; break; }
+    done
+    if [[ -z "$rc_file" ]]; then
+        rc_file="$profile"
+        touch "$rc_file"
+    fi
+
+    if ! grep -qF "$HOME/.local/bin" "$rc_file" 2>/dev/null; then
+        printf '\n# Added by the rvs installer\nexport PATH="$HOME/.local/bin:$PATH"\n' >> "$rc_file"
+        success "Added $HOME/.local/bin to PATH in $rc_file."
+        info "Open a new terminal for the 'rvs' command to become available."
     fi
 }
 

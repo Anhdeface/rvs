@@ -1,0 +1,126 @@
+# =============================================================================
+# Build and publish the pre-built rvs binaries for every release.
+#
+# The installers download these assets instead of forcing a local Cargo build:
+#   install.sh  -> rvs-linux-x86_64, rvs-linux-aarch64,
+#                  rvs-macos-arm64, rvs-macos-x86_64
+#   install.ps1 -> rvs-windows-x86_64.exe
+#
+# Each binary is published together with a `<asset>.sha256` checksum file,
+# which both installers verify before replacing the local executable.
+# =============================================================================
+
+name: Release Binaries
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to build and attach the assets to (e.g. v0.4.4)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: ${{ matrix.asset }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            asset: rvs-linux-x86_64
+            shell: bash
+            cross: 'false'
+          - os: ubuntu-latest
+            target: aarch64-unknown-linux-gnu
+            asset: rvs-linux-aarch64
+            shell: bash
+            cross: 'true'
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            asset: rvs-macos-arm64
+            shell: bash
+            cross: 'false'
+          - os: macos-13
+            target: x86_64-apple-darwin
+            asset: rvs-macos-x86_64
+            shell: bash
+            cross: 'false'
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset: rvs-windows-x86_64.exe
+            shell: pwsh
+            cross: 'false'
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            asset: rvs-windows-arm64.exe
+            shell: pwsh
+            cross: 'false'
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.event.release.tag_name }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      # Cross-compiling Linux aarch64 needs a cross toolchain; `cross` drives
+      # it through Docker on the ubuntu runner.
+      - name: Install cross
+        if: matrix.cross == 'true'
+        uses: taiki-e/install-action@cross
+
+      - name: Build
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ matrix.cross }}" = "true" ]; then
+            cross build --release --target ${{ matrix.target }} --bin rvs
+          else
+            cargo build --release --target ${{ matrix.target }} --bin rvs
+          fi
+
+      - name: Stage asset
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/dist"
+          mkdir -p "$stage"
+          src="target/${{ matrix.target }}/release/rvs"
+          [ -f "$src" ] || src="target/${{ matrix.target }}/release/rvs.exe"
+          cp "$src" "$stage/${{ matrix.asset }}"
+          chmod 755 "$stage/${{ matrix.asset }}"
+          echo "Staged $stage/${{ matrix.asset }}"
+
+      - name: Generate checksum
+        shell: pwsh
+        run: |
+          $asset = '${{ matrix.asset }}'
+          $dir = Join-Path $env:RUNNER_TEMP 'dist'
+          $path = Join-Path $dir $asset
+          $hash = (Get-FileHash -Path $path -Algorithm SHA256).Hash.ToLower()
+          "$hash  $asset" | Set-Content -Path "$path.sha256" -Encoding ASCII
+          Write-Output "$hash  $asset"
+
+      - name: Upload to release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.tag || github.event.release.tag_name }}
+          files: |
+            ${{ runner.temp }}/dist/${{ matrix.asset }}
+            ${{ runner.temp }}/dist/${{ matrix.asset }}.sha256
+          fail_on_unmatched_files: true
