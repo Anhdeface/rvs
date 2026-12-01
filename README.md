@@ -31,17 +31,44 @@ cd rvs
 .\install.ps1              # interactive menu
 .\install.ps1 -Diagnostics # environment report only (no changes)
 .\install.ps1 -Setup       # non-interactive agent setup
+.\install.ps1 -Update      # review and sync with GitHub after confirmation
+.\install.ps1 -Uninstall   # remove MCP entries and skills
 ```
 
 The script performs the same steps as `install.sh`: dependency pre-flight checks
 (Python 3.9+, Java JDK, Apktool, radare2, Git, jq, Cargo), builds `rvs.exe`,
 exports MCP tool schemas, and registers the server with the detected agents
 (Cursor `~/.cursor/mcp.json`, Antigravity `~/.gemini/config/mcp_config.json`,
-Claude Desktop/Code, OpenCode). The `SKILL.md` definition is attached to each
-configured agent by default.
+Claude Desktop/Code, OpenCode `~/.config/opencode/opencode.json`). The
+`SKILL.md` definition is attached to each configured agent by default.
 
-**The installer never downloads anything.** Missing optional tools are only
-reported with manual setup instructions — it is up to you to fetch them.
+Both installers share the same toolchain and the same JSON layout, so the
+generated configuration files are interchangeable between the two.
+
+**The installer never downloads third-party tools.** Missing optional tools are
+only reported with manual setup instructions — it is up to you to fetch them.
+The only download it performs is the project's own pre-built `rvs` binary from
+its GitHub release, falling back to a local `cargo build` when unavailable.
+
+#### Staying in sync with `git pull`
+
+Windows has no symlinks without administrator rights, so the PowerShell
+installer attaches `SKILL.md` with a **live link** instead of a copy:
+
+1. A file symlink is attempted first (exact parity with `install.sh`).
+2. When that is unavailable — Developer Mode off, or a non-elevated shell —
+   it falls back to an **NTFS junction** pointing at the repository root.
+   Junctions need no elevation and always resolve to the current repository
+   content, so the attached skill never goes stale after a `git pull`.
+
+The compiled binary is a build artifact and cannot be linked. Rebuilding it is
+always an explicit action: use menu option 2 (`Manage rvs CLI` → `Rebuild
+binary`) or `.\install.ps1 -Update` after a `git pull`. The installer never
+rebuilds the binary in the background and never leaves any background process
+running on your machine.
+
+The `rvs` CLI itself is installed as a shim at `~/.local/bin/rvs.cmd` that
+points at `target/release/rvs.exe`, so it always runs the current build.
 
 ### Apktool (optional, for `rvs apk unpack`)
 

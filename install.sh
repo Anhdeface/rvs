@@ -70,18 +70,13 @@ check_repo_sync_status() {
         return 0
     fi
 
-    local current_branch local_commit
-    current_branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "main")
+    local local_commit
     local_commit=$(git rev-parse HEAD 2>/dev/null || true)
     [[ -z "$local_commit" ]] && return 0
 
-    # 1. Check remote branch status
-    local remote_branch_commit=""
-    if [[ "$current_branch" != "HEAD" ]]; then
-        remote_branch_commit=$(run_with_timeout 4 git ls-remote origin "refs/heads/$current_branch" 2>/dev/null | awk '{print $1}')
-    fi
-
-    # 2. Check latest remote release tag
+    # Only a published release tag triggers a notification. New commits on the
+    # branch are not announced on their own; the user pulls them when they
+    # explicitly ask for it.
     local latest_tag tag_commit=""
     latest_tag=$(run_with_timeout 4 git ls-remote --tags --sort="v:refname" origin 2>/dev/null | grep -v '\^{}' | tail -n1 | sed 's/.*refs\/tags\///' || true)
     if [[ -n "$latest_tag" && "$latest_tag" =~ ^v?[0-9]+(\.[0-9]+)*([a-zA-Z0-9._-]+)?$ ]]; then
@@ -91,15 +86,6 @@ check_repo_sync_status() {
     local is_synced=true
     local update_reason=""
 
-    # Check if remote branch has new commits not contained in local
-    if [[ -n "$remote_branch_commit" && "$remote_branch_commit" != "$local_commit" ]]; then
-        if ! git merge-base --is-ancestor "$remote_branch_commit" "$local_commit" 2>/dev/null; then
-            is_synced=false
-            update_reason="Branch $current_branch updated"
-        fi
-    fi
-
-    # Check if remote has a release tag not contained in local
     if [[ -n "$tag_commit" && "$tag_commit" != "$local_commit" ]]; then
         if ! git merge-base --is-ancestor "$tag_commit" "$local_commit" 2>/dev/null; then
             is_synced=false
@@ -409,9 +395,12 @@ run_preflight_diagnostics() {
 }
 
 # =============================================================================
-# 2. MCP Proxy (Non-blocking background launcher for Agents)
+# 2. MCP Proxy (Non-blocking launcher for Agents)
 # =============================================================================
 run_mcp_launcher() {
+    # Notify-only release check. The check runs inline (no detached process),
+    # is rate-limited to once a day and only records a marker; it never
+    # downloads, pulls or rebuilds anything on its own.
     local now
     now=$(date +%s)
     local last=0
@@ -422,11 +411,10 @@ run_mcp_launcher() {
         [[ "$raw_last" =~ ^[0-9]+$ ]] && last="$raw_last"
     fi
 
-    # Check update at most once per 24h (86400s) in background (notify-only)
     if (( (now - last) >= 86400 )); then
         mkdir -p "$CACHE_DIR"
         echo "$now" > "$LAST_CHECK_FILE"
-        ( bash "$REPO_DIR/install.sh" --check-update-silent >/dev/null 2>&1 & )
+        check_repo_sync_status
     fi
 
     exec python3 "$HARNESS_PATH" --mcp
@@ -690,7 +678,7 @@ JSON_EOF
     echo ""
     echo "Skill: copy or link $SKILL_SRC"
     echo ""
-    info "Manual setup does not enable background update checks."
+    info "Manual setup does not enable the release notification check."
 }
 
 # =============================================================================
@@ -768,6 +756,42 @@ safe_merge_mcp_config() {
     return 1
 }
 
+safe_merge_opencode_config() {
+    # OpenCode stores MCP servers under "mcp.servers" instead of "mcpServers".
+    local config_file="$1"
+    local mcp_cmd="$2"
+    local mcp_args="$3"
+
+    local config_dir
+    config_dir="$(dirname -- "$config_file")"
+    mkdir -p -m 755 "$config_dir"
+
+    if [[ ! -s "$config_file" ]] || ! jq empty "$config_file" 2>/dev/null; then
+        echo '{"mcp":{"servers":{}}}' > "$config_file"
+    fi
+
+    cp -f "$config_file" "${config_file}.bak"
+
+    local updated_json
+    if updated_json=$(jq \
+        --arg cmd "$mcp_cmd" \
+        --argjson args "$mcp_args" \
+        '.mcp.servers.rvs = { "command": $cmd, "args": $args }' \
+        "$config_file" 2>/dev/null); then
+        if [[ -n "$updated_json" ]] && echo "$updated_json" | jq empty 2>/dev/null; then
+            local temp_cfg="${config_file}.tmp.$$"
+            echo "$updated_json" > "$temp_cfg"
+            mv -f "$temp_cfg" "$config_file"
+            chmod 644 "$config_file" 2>/dev/null || true
+            return 0
+        fi
+    fi
+
+    error "Failed to generate valid JSON for $config_file. Restored backup."
+    cp -f "${config_file}.bak" "$config_file"
+    return 1
+}
+
 export_antigravity_tools() {
     local schemas_dir="$HOME/.gemini/antigravity-cli/mcp/rvs"
     mkdir -p "$schemas_dir"
@@ -825,11 +849,14 @@ configure_claude_core() {
 
 configure_cursor_core() {
     local use_lazy="$1"
+    local skill_mode="$2"
     local cmd args_json
     { read -r cmd; read -r args_json; } < <(get_mcp_cmd_and_args "$use_lazy")
 
     local cursor_cfg="$HOME/.cursor/mcp.json"
     safe_merge_mcp_config "$cursor_cfg" "$cmd" "$args_json"
+
+    attach_skill_to_dir "$HOME/.cursor/skills/rvs" "Cursor" "$skill_mode"
     success "Cursor configured."
 }
 
@@ -838,13 +865,18 @@ configure_opencode_core() {
     local skill_mode="$2"
     local mcp_configured=false
 
+    local -a mcp_command
+    local cmd args_json
+    { read -r cmd; read -r args_json; } < <(get_mcp_cmd_and_args "$use_lazy")
+    mcp_command=("$cmd")
+    while IFS= read -r arg; do
+        [[ -n "$arg" ]] && mcp_command+=("$arg")
+    done < <(printf '%s' "$args_json" | jq -r '.[]?' 2>/dev/null)
+
     if command -v opencode &>/dev/null; then
-        local -a mcp_command
-        if [[ "$use_lazy" == true ]]; then
-            mcp_command=("$REPO_DIR/install.sh" "--mcp-proxy")
-        else
-            mcp_command=(python3 "$HARNESS_PATH" "--mcp")
-        fi
+        # OpenCode V2 has no MCP remove command, so drop the stale entry first.
+        remove_opencode_mcp_server "$OPENCODE_CONFIG_DIR/opencode.json"
+        remove_opencode_mcp_server "$OPENCODE_CONFIG_DIR/opencode.jsonc"
 
         if opencode mcp add rvs --global -- "${mcp_command[@]}" >/dev/null; then
             mcp_configured=true
@@ -852,7 +884,18 @@ configure_opencode_core() {
             warn "Failed to configure the OpenCode MCP server."
         fi
     else
-        warn "OpenCode CLI not found. Skipping MCP configuration."
+        # No CLI available: write the JSON config directly when the OpenCode
+        # configuration directory exists.
+        if [[ -d "$OPENCODE_CONFIG_DIR" ]]; then
+            local opencode_cfg="$OPENCODE_CONFIG_DIR/opencode.json"
+            if safe_merge_opencode_config "$opencode_cfg" "$cmd" "$args_json"; then
+                mcp_configured=true
+            else
+                warn "Failed to write the OpenCode MCP configuration."
+            fi
+        else
+            warn "OpenCode CLI not found. Skipping MCP configuration."
+        fi
     fi
 
     attach_skill_to_dir "$OPENCODE_CONFIG_DIR/skills/rvs" "OpenCode" "$skill_mode"
@@ -1060,12 +1103,12 @@ run_installation_wizard() {
         [[ "$skill_choice" == "2" ]] && skill_mode="copy"
     fi
 
-    # Step 3: Background Update Check
+    # Step 3: Release Notification Check
     local use_lazy=false
     if [[ "$agent_choice" =~ ^[1-5]$ ]]; then
         echo ""
         echo -e "${C_BOLD}[3/3] Update check${C_RESET}"
-        echo "  Check GitHub once per day in the background (notify only)."
+        echo "  Check GitHub once per day (notify only; never updates on its own)."
         local lazy_choice="Y"
         prompt_input "  Enable? [Y/n]: " "Y" lazy_choice
         [[ "$lazy_choice" =~ ^[Yy]$ ]] && use_lazy=true
@@ -1107,7 +1150,7 @@ run_installation_wizard() {
         1)
             [[ "$AG_ANTIGRAVITY" == true ]] && configure_antigravity_core "$use_lazy" "$skill_mode"
             [[ "$AG_CLAUDE" == true ]] && configure_claude_core "$use_lazy" "$skill_mode"
-            [[ "$AG_CURSOR" == true ]] && configure_cursor_core "$use_lazy"
+            [[ "$AG_CURSOR" == true ]] && configure_cursor_core "$use_lazy" "$skill_mode"
             [[ "$AG_OPENCODE" == true ]] && configure_opencode_core "$use_lazy" "$skill_mode"
             if [[ "$AG_ANTIGRAVITY" == false && "$AG_CLAUDE" == false && "$AG_CURSOR" == false && "$AG_OPENCODE" == false ]]; then
                 configure_antigravity_core "$use_lazy" "$skill_mode"
@@ -1121,7 +1164,7 @@ run_installation_wizard() {
             configure_claude_core "$use_lazy" "$skill_mode"
             ;;
         4)
-            configure_cursor_core "$use_lazy"
+            configure_cursor_core "$use_lazy" "$skill_mode"
             ;;
         5)
             configure_opencode_core "$use_lazy" "$skill_mode"
