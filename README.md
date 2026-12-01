@@ -1,6 +1,6 @@
 # rvs: High-Performance Binary Analysis, Dynamic RE, Debugging & Instrumentation Engine
 
-[![Version](https://img.shields.io/badge/version-v0.4.3-blue.svg)](Cargo.toml)
+[![Version](https://img.shields.io/badge/version-v0.4.4-blue.svg)](Cargo.toml)
 [![Rust](https://img.shields.io/badge/rust-2021_edition-orange.svg)](https://www.rust-lang.org)
 [![Python](https://img.shields.io/badge/python-3.9%2B-blue.svg)](https://www.python.org)
 [![MCP](https://img.shields.io/badge/protocol-MCP_Compliant-purple.svg)](https://modelcontextprotocol.io/)
@@ -20,6 +20,66 @@ cd rvs
 ./install.sh
 ```
 The installer checks prerequisites, compiles the `rvs` binary, sets up shell symlinks (`~/.local/bin/rvs`), extracts MCP tool schemas, and registers the server with detected AI agent environments.
+
+### 1b. Windows Setup (PowerShell)
+
+On Windows, use the native PowerShell installer instead of `install.sh`:
+
+```powershell
+git clone https://github.com/Anhdeface/rvs.git
+cd rvs
+.\install.ps1              # interactive menu
+.\install.ps1 -Diagnostics # environment report only (no changes)
+.\install.ps1 -Setup       # non-interactive agent setup
+```
+
+The script performs the same steps as `install.sh`: dependency pre-flight checks
+(Python 3.9+, Java JDK, Apktool, radare2, Git, jq, Cargo), builds `rvs.exe`,
+exports MCP tool schemas, and registers the server with the detected agents
+(Cursor `~/.cursor/mcp.json`, Antigravity `~/.gemini/config/mcp_config.json`,
+Claude Desktop/Code, OpenCode). The `SKILL.md` definition is attached to each
+configured agent by default.
+
+**The installer never downloads anything.** Missing optional tools are only
+reported with manual setup instructions — it is up to you to fetch them.
+
+### Apktool (optional, for `rvs apk unpack`)
+
+`rvs apk unpack` falls back to the pure-Rust engine when Apktool is absent, but
+the Apktool path yields richer smali and resource output. To install it manually:
+
+1. Download the standalone JAR from
+   [iBotPeaches/Apktool releases](https://github.com/iBotPeaches/Apktool/releases).
+2. Copy it to any directory of your choice.
+3. Point the engine at it (either variable works):
+   ```powershell
+   setx APKTOOL_JAR "<tools>\apktool\apktool.jar"
+   setx APKTOOL_PATH "<tools>\apktool\apktool.cmd"
+   ```
+   Alternatively drop the JAR next to the engine: `<repo>\apktool.jar`.
+
+Manual MCP entry on Windows — note that `python` is used instead of `python3`,
+and paths use Windows separators:
+
+```json
+{
+  "mcpServers": {
+    "rvs": {
+      "command": "python",
+      "args": ["C:\\path\\to\\rvs\\rvs_agent_harness.py", "--mcp"]
+    }
+  }
+}
+```
+
+**Windows notes:**
+- The binary is named `rvs.exe`; `rvs` commands in the catalog below work identically.
+- `apktool` may be a `.jar`; `rvs` locates it via `PATH`, `JAVA_HOME`, or the
+  well-known install directories under `%USERPROFILE%`.
+- The `rvs dynamic debug ...` family (ptrace-based) is Linux-only. On Windows use
+  the `rvs frida ...` (r2frida) tools for live debugging instead.
+- Tests that execute Linux ELF binaries are skipped automatically on Windows;
+  the rest of the suite runs unchanged.
 
 ### 2. AI Agent MCP Configuration
 

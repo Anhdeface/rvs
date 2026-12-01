@@ -9,6 +9,10 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::error::AppError;
+use crate::platform::{
+    home_dir, kill_process_tree, resolve_executable_in, resolve_executable_on_path,
+    windows_jdk_roots,
+};
 
 /// Apktool runner representation: either a native/wrapper binary or a standalone `.jar` file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,38 +46,49 @@ impl JavaEnvironment {
     /// 1. `JAVA_HOME` environment variable (`$JAVA_HOME/bin/java`)
     /// 2. `PATH` environment variable lookup
     /// 3. Standard fallback locations (`~/.local/opt/jdk/bin/java`, `/usr/bin/java`, etc.)
+    ///
+    /// On Windows the executable suffix (`.exe`) is resolved automatically and
+    /// well-known JDK installation roots are scanned.
     pub fn find_java() -> Option<PathBuf> {
         // 1. JAVA_HOME
         if let Ok(java_home) = std::env::var("JAVA_HOME") {
-            let candidate = PathBuf::from(java_home).join("bin").join("java");
-            if candidate.is_file() {
-                return Some(candidate);
+            if let Some(found) = resolve_executable_in(&PathBuf::from(java_home).join("bin"), "java") {
+                return Some(found);
             }
         }
 
         // 2. PATH
-        if let Ok(path_var) = std::env::var("PATH") {
-            for dir in std::env::split_paths(&path_var) {
-                let candidate = dir.join("java");
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
-            }
+        if let Some(found) = resolve_executable_on_path("java") {
+            return Some(found);
         }
 
         // 3. Standard user and system fallback locations
         let mut fallbacks = Vec::new();
-        if let Ok(home) = std::env::var("HOME") {
-            fallbacks.push(PathBuf::from(&home).join(".local/opt/jdk/bin/java"));
-            fallbacks.push(PathBuf::from(&home).join(".jdks").join("openjdk-21").join("bin/java"));
-            fallbacks.push(PathBuf::from(&home).join(".jdks").join("openjdk-17").join("bin/java"));
+        if let Some(home) = home_dir() {
+            fallbacks.push(home.join(".local/opt/jdk/bin/java"));
+            fallbacks.push(home.join(".jdks/openjdk-21/bin/java"));
+            fallbacks.push(home.join(".jdks/openjdk-17/bin/java"));
         }
         fallbacks.push(PathBuf::from("/usr/bin/java"));
         fallbacks.push(PathBuf::from("/usr/local/bin/java"));
         fallbacks.push(PathBuf::from("/usr/lib/jvm/default-java/bin/java"));
         fallbacks.push(PathBuf::from("/usr/lib/jvm/default/bin/java"));
 
-        fallbacks.into_iter().find(|candidate| candidate.is_file())
+        for candidate in fallbacks {
+            if let Some(found) = resolve_executable_in(candidate.parent().unwrap_or(Path::new(".")), "java")
+            {
+                return Some(found);
+            }
+        }
+
+        // 4. Windows: scan well-known JDK installation roots
+        for bin_dir in windows_jdk_roots() {
+            if let Some(found) = resolve_executable_in(&bin_dir, "java") {
+                return Some(found);
+            }
+        }
+
+        None
     }
 
     /// Query the Java version by executing `<java> -version`.
@@ -152,37 +167,70 @@ impl JavaEnvironment {
     }
 
     /// Find an Apktool runner (executable wrapper or `.jar`).
+    ///
+    /// Discovery order:
+    /// 1. `APKTOOL_PATH` environment variable (explicit executable)
+    /// 2. `apktool` executable on `PATH`
+    /// 3. Standard user/system executable directories
+    /// 4. `APKTOOL_JAR` environment variable (standalone JAR)
+    /// 5. Standard user/system JAR directories
     pub fn find_apktool() -> Option<ApktoolRunner> {
-        // 1. Look for `apktool` executable in PATH
-        if let Ok(path_var) = std::env::var("PATH") {
-            for dir in std::env::split_paths(&path_var) {
-                let candidate = dir.join("apktool");
-                if candidate.is_file() {
-                    return Some(ApktoolRunner::Executable(candidate));
-                }
+        // 1. Explicit override: APKTOOL_PATH
+        if let Ok(explicit) = std::env::var("APKTOOL_PATH") {
+            let path = PathBuf::from(explicit);
+            if path.is_file() {
+                return Some(ApktoolRunner::Executable(path));
             }
         }
 
-        // 2. Look for executable in standard user/system directories
+        // 2. Look for `apktool` executable in PATH
+        if let Some(found) = resolve_executable_on_path("apktool") {
+            return Some(ApktoolRunner::Executable(found));
+        }
+
+        // 3. Look for executable in standard user/system directories
         let mut exe_candidates = Vec::new();
-        if let Ok(home) = std::env::var("HOME") {
-            exe_candidates.push(PathBuf::from(&home).join(".local/bin/apktool"));
+        if let Some(home) = home_dir() {
+            exe_candidates.push(home.join(".local/bin/apktool"));
         }
         exe_candidates.push(PathBuf::from("/usr/local/bin/apktool"));
         exe_candidates.push(PathBuf::from("/usr/bin/apktool"));
 
-        if let Some(exe) = exe_candidates.into_iter().find(|candidate| candidate.is_file()) {
-            return Some(ApktoolRunner::Executable(exe));
+        for candidate in exe_candidates {
+            if let Some(found) =
+                resolve_executable_in(candidate.parent().unwrap_or(Path::new(".")), "apktool")
+            {
+                return Some(ApktoolRunner::Executable(found));
+            }
         }
 
-        // 3. Look for `apktool.jar` standalone
+        // 4. Explicit override: APKTOOL_JAR
+        if let Ok(explicit) = std::env::var("APKTOOL_JAR") {
+            let jar_path = PathBuf::from(explicit);
+            if jar_path.is_file() {
+                if let Some(java_bin) = Self::find_java() {
+                    return Some(ApktoolRunner::Jar { java_bin, jar_path });
+                }
+            }
+        }
+
+        // 5. Look for `apktool.jar` standalone
         let mut jar_candidates = Vec::new();
-        if let Ok(home) = std::env::var("HOME") {
-            jar_candidates.push(PathBuf::from(&home).join(".local/opt/apktool/apktool.jar"));
+        if let Some(home) = home_dir() {
+            jar_candidates.push(home.join(".local/opt/apktool/apktool.jar"));
         }
         jar_candidates.push(PathBuf::from("/usr/local/share/apktool/apktool.jar"));
         jar_candidates.push(PathBuf::from("/usr/share/java/apktool.jar"));
         jar_candidates.push(PathBuf::from("/opt/apktool/apktool.jar"));
+
+        // Windows-friendly locations: a JAR dropped next to the engine, inside
+        // the user-local tools directory, or under a dedicated tools root.
+        jar_candidates.push(PathBuf::from("apktool.jar"));
+        if let Some(home) = home_dir() {
+            jar_candidates.push(home.join("apktool.jar"));
+            jar_candidates.push(home.join(".apktool/apktool.jar"));
+            jar_candidates.push(home.join("tools/apktool.jar"));
+        }
 
         if let Some(java_bin) = Self::find_java() {
             if let Some(jar_path) = jar_candidates.into_iter().find(|p| p.is_file()) {
@@ -312,6 +360,10 @@ pub fn run_apktool_decode_options(
             }
             Ok(None) => {
                 if start.elapsed() >= timeout {
+                    // Terminate the whole process tree before joining the
+                    // reader threads: a grandchild inheriting the stdout pipe
+                    // would keep it open and block the join indefinitely.
+                    kill_process_tree(child.id());
                     let _ = child.kill();
                     let _ = child.wait();
                     let _ = stdout_handle.join();
@@ -324,6 +376,7 @@ pub fn run_apktool_decode_options(
                 std::thread::sleep(poll_interval);
             }
             Err(e) => {
+                kill_process_tree(child.id());
                 let _ = child.kill();
                 let _ = child.wait();
                 let _ = stdout_handle.join();

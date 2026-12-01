@@ -5,6 +5,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use serde::de::DeserializeOwned;
+use crate::platform::{kill_process_tree, null_device};
 use crate::response::AppError;
 
 #[cfg(unix)]
@@ -22,14 +23,18 @@ struct pollfd {
 
 #[cfg(unix)]
 extern "C" {
-    fn kill(pid: i32, sig: i32) -> i32;
     fn poll(fds: *mut pollfd, nfds: usize, timeout: std::os::raw::c_int) -> std::os::raw::c_int;
 }
 
 struct R2Session {
     child: std::process::Child,
     stdin: std::process::ChildStdin,
+    /// Direct stdout handle, used by the Unix path which can poll the fd.
+    #[cfg(unix)]
     stdout: std::process::ChildStdout,
+    /// Reader channel used by the Windows path, where fd polling is unavailable.
+    #[cfg(windows)]
+    reader_rx: Option<std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>>,
     buffer: Vec<u8>,
     buf_pos: usize,
     buf_len: usize,
@@ -40,10 +45,7 @@ impl R2Session {
     fn terminate(&mut self) {
         if !self.terminated {
             self.terminated = true;
-            #[cfg(unix)]
-            unsafe {
-                kill(-(self.child.id() as i32), 9);
-            }
+            kill_process_tree(self.child.id());
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
@@ -52,9 +54,6 @@ impl R2Session {
     fn read_response(&mut self, timeout: Duration) -> Result<Vec<u8>, AppError> {
         let start = std::time::Instant::now();
         let mut result = Vec::new();
-
-        #[cfg(unix)]
-        let raw_fd = self.stdout.as_raw_fd();
 
         loop {
             // First check if there is any \0 in the buffered data
@@ -84,47 +83,89 @@ impl R2Session {
                 )));
             }
             let remaining = timeout - elapsed;
-            let remaining_ms = (remaining.as_millis() as std::os::raw::c_int).max(1);
 
-            #[cfg(unix)]
-            {
-                let mut pfd = pollfd {
-                    fd: raw_fd,
-                    events: 0x0001, // POLLIN
-                    revents: 0,
-                };
-                let ret = unsafe { poll(&mut pfd, 1, remaining_ms) };
-                if ret < 0 {
-                    self.terminate();
-                    return Err(AppError::R2ExecutionError("poll() error on radare2 stdout".to_string()));
-                }
-                if ret == 0 {
-                    self.terminate();
-                    return Err(AppError::Timeout(format!(
-                        "radare2 process timed out after {}s",
-                        timeout.as_secs()
-                    )));
-                }
-            }
-
-            self.buf_pos = 0;
-            match self.stdout.read(&mut self.buffer) {
-                Ok(0) => {
-                    self.terminate();
-                    return Err(AppError::R2ExecutionError(
-                        "radare2 persistent process closed unexpectedly (EOF)".to_string(),
-                    ));
-                }
-                Ok(n) => {
-                    self.buf_len = n;
-                }
+            // Acquire the next chunk of output, honouring the remaining budget.
+            let chunk = match self.read_chunk(remaining) {
+                Ok(chunk) => chunk,
                 Err(e) => {
                     self.terminate();
-                    return Err(AppError::R2ExecutionError(format!(
-                        "Failed to read from radare2 stdout: {e}"
-                    )));
+                    return Err(e);
                 }
+            };
+
+            self.buf_pos = 0;
+            self.buf_len = chunk.len();
+            self.buffer = chunk;
+
+            if self.buf_len == 0 {
+                self.terminate();
+                return Err(AppError::R2ExecutionError(
+                    "radare2 persistent process closed unexpectedly (EOF)".to_string(),
+                ));
             }
+        }
+    }
+
+    /// Reads the next available chunk of stdout, bounded by `timeout`.
+    ///
+    /// Unix uses `poll()` on the raw fd so the wait is interruptible and
+    /// timeout-bounded. Windows has no equivalent fd polling primitive, so the
+    /// stdout pipe is drained by a background reader thread that forwards
+    /// chunks over a channel; the channel receive is bounded by a timeout.
+    #[cfg(unix)]
+    fn read_chunk(&mut self, timeout: Duration) -> Result<Vec<u8>, AppError> {
+        let remaining_ms = (timeout.as_millis() as std::os::raw::c_int).max(1);
+        let mut pfd = pollfd {
+            fd: self.stdout.as_raw_fd(),
+            events: 0x0001, // POLLIN
+            revents: 0,
+        };
+        let ret = unsafe { poll(&mut pfd, 1, remaining_ms) };
+        if ret < 0 {
+            return Err(AppError::R2ExecutionError(
+                "poll() error on radare2 stdout".to_string(),
+            ));
+        }
+        if ret == 0 {
+            return Err(AppError::Timeout(format!(
+                "radare2 process timed out after {}s",
+                timeout.as_secs()
+            )));
+        }
+
+        // A single `read` returns whatever is currently buffered without
+        // waiting for EOF, which keeps the poll-based timeout authoritative.
+        let mut chunk = vec![0u8; 8192];
+        match self.stdout.read(&mut chunk) {
+            Ok(0) => Ok(Vec::new()),
+            Ok(n) => {
+                chunk.truncate(n);
+                Ok(chunk)
+            }
+            Err(e) => Err(AppError::R2ExecutionError(format!(
+                "Failed to read from radare2 stdout: {e}"
+            ))),
+        }
+    }
+
+    #[cfg(windows)]
+    fn read_chunk(&mut self, timeout: Duration) -> Result<Vec<u8>, AppError> {
+        let rx = self.reader_rx.as_ref().ok_or_else(|| {
+            AppError::R2ExecutionError("radare2 stdout reader is not available".to_string())
+        })?;
+
+        match rx.recv_timeout(timeout) {
+            Ok(Ok(chunk)) => Ok(chunk),
+            Ok(Err(e)) => Err(AppError::R2ExecutionError(format!(
+                "Failed to read from radare2 stdout: {e}"
+            ))),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(AppError::Timeout(format!(
+                "radare2 process timed out after {}s",
+                timeout.as_secs()
+            ))),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(AppError::R2ExecutionError(
+                "radare2 persistent process closed unexpectedly (EOF)".to_string(),
+            )),
         }
     }
 
@@ -318,8 +359,8 @@ impl R2Driver {
         cmd.env("TERM", "dumb")
             .env("NO_COLOR", "1")
             .env("R2_NOPLUGINS", "1")
-            .env("RADARE2_RCFILE", "/dev/null")
-            .env("R2_RCFILE", "/dev/null")
+            .env("RADARE2_RCFILE", null_device())
+            .env("R2_RCFILE", null_device())
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null());
@@ -338,10 +379,45 @@ impl R2Driver {
             AppError::R2ExecutionError("Failed to open stdout for radare2".to_string())
         })?;
 
+        // On Windows the stdout pipe is drained by a background reader thread so
+        // that reads can be bounded by a timeout (see `read_chunk`).
+        #[cfg(windows)]
+        let (reader_rx, reader_handle) = {
+            let (tx, rx) = std::sync::mpsc::channel::<std::io::Result<Vec<u8>>>();
+            let handle = std::thread::spawn(move || {
+                let mut stdout = stdout;
+                let mut buf = vec![0u8; 8192];
+                loop {
+                    match stdout.read(&mut buf) {
+                        Ok(0) => {
+                            let _ = tx.send(Ok(Vec::new()));
+                            break;
+                        }
+                        Ok(n) => {
+                            if tx.send(Ok(buf[..n].to_vec())).is_err() {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            let _ = tx.send(Err(e));
+                            break;
+                        }
+                    }
+                }
+            });
+            (Some(rx), Some(handle))
+        };
+
+        #[cfg(unix)]
+        let _reader_handle: Option<std::thread::JoinHandle<()>> = None;
+
         let mut session = R2Session {
             child,
             stdin,
+            #[cfg(unix)]
             stdout,
+            #[cfg(windows)]
+            reader_rx,
             buffer: vec![0u8; 16384],
             buf_pos: 0,
             buf_len: 0,
@@ -353,6 +429,10 @@ impl R2Driver {
             session.terminate();
             return Err(e);
         }
+
+        // Detach the reader thread; it terminates when the pipe closes.
+        #[cfg(windows)]
+        drop(reader_handle);
 
         Ok(session)
     }
@@ -402,8 +482,8 @@ impl R2Driver {
         cmd.env("TERM", "dumb")
             .env("NO_COLOR", "1")
             .env("R2_NOPLUGINS", "1")
-            .env("RADARE2_RCFILE", "/dev/null")
-            .env("R2_RCFILE", "/dev/null")
+            .env("RADARE2_RCFILE", null_device())
+            .env("R2_RCFILE", null_device())
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
@@ -719,10 +799,7 @@ fn execute_command_with_timeout(
             Ok(Some(status)) => break status,
             Ok(None) => {
                 if start.elapsed() >= timeout {
-                    #[cfg(unix)]
-                    unsafe {
-                        kill(-(child.id() as i32), 9);
-                    }
+                    kill_process_tree(child.id());
                     let _ = child.kill();
                     let _ = child.wait();
                     let _ = stdout_handle.join();
@@ -738,10 +815,7 @@ fn execute_command_with_timeout(
                 }
             }
             Err(e) => {
-                #[cfg(unix)]
-                unsafe {
-                    kill(-(child.id() as i32), 9);
-                }
+                kill_process_tree(child.id());
                 let _ = child.kill();
                 let _ = child.wait();
                 let _ = stdout_handle.join();

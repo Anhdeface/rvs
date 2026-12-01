@@ -12,6 +12,7 @@ Generates:
 import os
 import shutil
 import subprocess
+import sys
 import zipfile
 from pathlib import Path
 
@@ -45,15 +46,60 @@ def compile_aarch64():
         "-o", str(out_stripped)
     ], check=True)
 
+def _cargo_registry_src() -> Path:
+    """Locate the local cargo registry source directory.
+
+    Resolved from `CARGO_HOME` (or the default location) so the fixture
+    generator works on every host instead of a single developer's machine.
+    """
+    cargo_home = os.environ.get("CARGO_HOME")
+    if cargo_home:
+        base = Path(cargo_home)
+    else:
+        base = Path.home() / ".cargo"
+    registry = base / "registry" / "src"
+    if not registry.is_dir():
+        return registry
+    # Prefer the standard sparse-index directory when present.
+    for child in sorted(registry.iterdir()):
+        if child.is_dir():
+            return child
+    return registry
+
+
+def _find_registry_asset(relative: str) -> Path:
+    """Find an asset inside any crate version present in the cargo registry."""
+    registry = _cargo_registry_src()
+    if not registry.is_dir():
+        return registry / relative
+    direct = registry / relative
+    if direct.exists():
+        return direct
+    # Fall back to a recursive search (crate versions differ across hosts).
+    name = Path(relative).name
+    for candidate in sorted(registry.rglob(name)):
+        if candidate.is_file():
+            return candidate
+    return direct
+
+
 def setup_dex():
-    dex_source = Path("/home/quanh/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/dex-0.5.0/resources/classes.dex")
+    dex_source = _find_registry_asset("dex-0.5.0/resources/classes.dex")
     target_dex = FIXTURES_DIR / "sample_classes.dex"
+    if not dex_source.is_file():
+        print(f"[!] Skipping DEX fixture: {dex_source} not found")
+        return
     print(f"[*] Copying {dex_source} to {target_dex}...")
     shutil.copyfile(dex_source, target_dex)
 
 def setup_manifest():
-    app_apk = Path("/home/quanh/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rusty-axml-0.2.1/tests/assets/app.apk")
+    app_apk = _find_registry_asset("tests/assets/app.apk")
     target_axml = FIXTURES_DIR / "sample_manifest.axml"
+    if not app_apk.is_file():
+        # The committed fixture is authoritative; only refresh it when the
+        # upstream asset is actually reachable.
+        print(f"[!] Skipping AXML fixture refresh: {app_apk} not found")
+        return
     print(f"[*] Extracting binary AndroidManifest.xml to {target_axml}...")
     with zipfile.ZipFile(app_apk, 'r') as z:
         with open(target_axml, 'wb') as f:
@@ -97,32 +143,47 @@ def setup_unpacked_dirs():
     lib_abi_dir2.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(FIXTURES_DIR / "sample_aarch64_lib.so", lib_abi_dir2 / "libnative.so")
 
-def setup_apk_archives():
+def setup_apk_archives(force: bool = False):
+    """Rebuild the APK archive fixtures.
+
+    The committed archives are richer than what this script can synthesize
+    (they carry a signing block and a populated resource tree), so existing
+    fixtures are preserved unless `force` is requested.
+    """
     # 1. sample_raw.apk (Full valid APK with binary AXML, DEX, and arm64-v8a .so)
     raw_apk = FIXTURES_DIR / "sample_raw.apk"
-    print(f"[*] Building {raw_apk}...")
-    with zipfile.ZipFile(raw_apk, 'w', compression=zipfile.ZIP_DEFLATED) as z:
-        z.write(FIXTURES_DIR / "sample_manifest.axml", "AndroidManifest.xml")
-        z.write(FIXTURES_DIR / "sample_classes.dex", "classes.dex")
-        z.write(FIXTURES_DIR / "sample_aarch64_lib.so", "lib/arm64-v8a/libnative.so")
-        z.writestr("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\nCreated-By: rvs-test-suite\n")
-        z.writestr("assets/app_config.json", '{"environment": "production", "debug": false}')
+    if raw_apk.exists() and not force:
+        print(f"[*] Keeping existing {raw_apk.name} (pass --force to rebuild)")
+    else:
+        print(f"[*] Building {raw_apk}...")
+        with zipfile.ZipFile(raw_apk, 'w', compression=zipfile.ZIP_DEFLATED) as z:
+            z.write(FIXTURES_DIR / "sample_manifest.axml", "AndroidManifest.xml")
+            z.write(FIXTURES_DIR / "sample_classes.dex", "classes.dex")
+            z.write(FIXTURES_DIR / "sample_aarch64_lib.so", "lib/arm64-v8a/libnative.so")
+            z.writestr("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\nCreated-By: rvs-test-suite\n")
+            z.writestr("assets/app_config.json", '{"environment": "production", "debug": false}')
 
     # 2. sample_no_so.apk (APK with DEX but no native libs)
     no_so_apk = FIXTURES_DIR / "sample_no_so.apk"
-    print(f"[*] Building {no_so_apk}...")
-    with zipfile.ZipFile(no_so_apk, 'w', compression=zipfile.ZIP_DEFLATED) as z:
-        z.write(FIXTURES_DIR / "sample_manifest.axml", "AndroidManifest.xml")
-        z.write(FIXTURES_DIR / "sample_classes.dex", "classes.dex")
+    if no_so_apk.exists() and not force:
+        print(f"[*] Keeping existing {no_so_apk.name} (pass --force to rebuild)")
+    else:
+        print(f"[*] Building {no_so_apk}...")
+        with zipfile.ZipFile(no_so_apk, 'w', compression=zipfile.ZIP_DEFLATED) as z:
+            z.write(FIXTURES_DIR / "sample_manifest.axml", "AndroidManifest.xml")
+            z.write(FIXTURES_DIR / "sample_classes.dex", "classes.dex")
 
     # 3. sample_multi_dex.apk (APK with multiple DEX files)
     multi_dex_apk = FIXTURES_DIR / "sample_multi_dex.apk"
-    print(f"[*] Building {multi_dex_apk}...")
-    with zipfile.ZipFile(multi_dex_apk, 'w', compression=zipfile.ZIP_DEFLATED) as z:
-        z.write(FIXTURES_DIR / "sample_manifest.axml", "AndroidManifest.xml")
-        z.write(FIXTURES_DIR / "sample_classes.dex", "classes.dex")
-        z.write(FIXTURES_DIR / "sample_classes.dex", "classes2.dex")
-        z.write(FIXTURES_DIR / "sample_aarch64_lib.so", "lib/arm64-v8a/libnative.so")
+    if multi_dex_apk.exists() and not force:
+        print(f"[*] Keeping existing {multi_dex_apk.name} (pass --force to rebuild)")
+    else:
+        print(f"[*] Building {multi_dex_apk}...")
+        with zipfile.ZipFile(multi_dex_apk, 'w', compression=zipfile.ZIP_DEFLATED) as z:
+            z.write(FIXTURES_DIR / "sample_manifest.axml", "AndroidManifest.xml")
+            z.write(FIXTURES_DIR / "sample_classes.dex", "classes.dex")
+            z.write(FIXTURES_DIR / "sample_classes.dex", "classes2.dex")
+            z.write(FIXTURES_DIR / "sample_aarch64_lib.so", "lib/arm64-v8a/libnative.so")
 
 def setup_adversarial_fixtures():
     print("[*] Creating adversarial and boundary fixtures...")
@@ -143,10 +204,11 @@ def setup_adversarial_fixtures():
     (bad_manifest_dir / "AndroidManifest.xml").write_bytes(b"<invalid xml < unclosed tag")
 
 if __name__ == "__main__":
+    force = "--force" in sys.argv
     compile_aarch64()
     setup_dex()
     setup_manifest()
     setup_unpacked_dirs()
-    setup_apk_archives()
+    setup_apk_archives(force=force)
     setup_adversarial_fixtures()
     print("[+] All fixtures created successfully in", FIXTURES_DIR)

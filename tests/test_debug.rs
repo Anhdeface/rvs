@@ -1,3 +1,10 @@
+//! Integration tests for the native interactive debugger.
+//!
+//! The debugger is implemented on top of Linux `ptrace`, so the whole suite
+//! is gated to Unix hosts. On Windows the `dynamic debug` subcommands report
+//! that native debugging is unavailable, which is exercised by the CLI
+//! contract tests instead.
+
 mod common;
 
 use common::*;
@@ -17,6 +24,7 @@ fn run_rvs_isolated(args: &[&str], socket: &Path) -> Output {
 
 /// Integration Test 1: Spawning a target binary under native debug mode
 #[test]
+#[cfg(unix)]
 fn test_debug_spawn_basic() {
     let temp_dir = tempfile::tempdir().unwrap();
     let sock = temp_dir.path().join("dbg.sock");
@@ -51,6 +59,7 @@ fn test_debug_spawn_basic() {
 
 /// Integration Test 2: Breakpoint setting, listing, and stepping workflow
 #[test]
+#[cfg(unix)]
 fn test_debug_breakpoint_and_step_workflow() {
     let temp_dir = tempfile::tempdir().unwrap();
     let sock = temp_dir.path().join("dbg.sock");
@@ -100,6 +109,7 @@ fn test_debug_breakpoint_and_step_workflow() {
 
 /// Integration Test 3: CPU register inspection, modification, and diffing
 #[test]
+#[cfg(unix)]
 fn test_debug_registers_read_and_mutation() {
     let temp_dir = tempfile::tempdir().unwrap();
     let sock = temp_dir.path().join("dbg.sock");
@@ -131,6 +141,7 @@ fn test_debug_registers_read_and_mutation() {
 
 /// Integration Test 4: Memory maps inspection and memory reading
 #[test]
+#[cfg(unix)]
 fn test_debug_memory_maps_and_reading() {
     let temp_dir = tempfile::tempdir().unwrap();
     let sock = temp_dir.path().join("dbg.sock");
@@ -164,6 +175,7 @@ fn test_debug_memory_maps_and_reading() {
 
 /// Integration Test 5: Process continuation to clean exit (exit code 0 on /bin/true)
 #[test]
+#[cfg(unix)]
 fn test_debug_continue_to_exit_success() {
     let temp_dir = tempfile::tempdir().unwrap();
     let sock = temp_dir.path().join("dbg.sock");
@@ -190,6 +202,7 @@ fn test_debug_continue_to_exit_success() {
 
 /// Integration Test 6: Process continuation to exit code 1 on /bin/false
 #[test]
+#[cfg(unix)]
 fn test_debug_continue_to_exit_false() {
     let temp_dir = tempfile::tempdir().unwrap();
     let sock = temp_dir.path().join("dbg.sock");
@@ -216,6 +229,7 @@ fn test_debug_continue_to_exit_false() {
 
 /// Integration Test 7: Signal exception capture (SIGSEGV) without debugger crashing
 #[test]
+#[cfg(unix)]
 fn test_debug_signal_crash_handling() {
     let temp_dir = tempfile::tempdir().unwrap();
     let sock = temp_dir.path().join("dbg.sock");
@@ -245,6 +259,7 @@ fn test_debug_signal_crash_handling() {
 
 /// Integration Test 8: Non-existent session returns exit code 1 (INVALID_ARGUMENT)
 #[test]
+#[cfg(unix)]
 fn test_debug_unknown_session_error() {
     let temp_dir = tempfile::tempdir().unwrap();
     let sock = temp_dir.path().join("dbg.sock");
@@ -263,6 +278,7 @@ fn test_debug_unknown_session_error() {
 
 /// Integration Test 9: Active sessions list and kill
 #[test]
+#[cfg(unix)]
 fn test_debug_list_sessions_and_kill() {
     let temp_dir = tempfile::tempdir().unwrap();
     let sock = temp_dir.path().join("dbg.sock");
@@ -296,6 +312,7 @@ fn test_debug_list_sessions_and_kill() {
 
 /// Integration Test 10: Compact mode reduces payload and omits verbose fields
 #[test]
+#[cfg(unix)]
 fn test_debug_compact_spawn_mode() {
     let temp_dir = tempfile::tempdir().unwrap();
     let sock = temp_dir.path().join("dbg.sock");

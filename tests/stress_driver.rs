@@ -12,8 +12,17 @@ use rvs::R2Driver;
 mod common;
 use common::*;
 
+/// Resolves the binary used to stress the radare2 driver.
+///
+/// `crackme_case` is a gitignored build artefact, so the committed
+/// `test_target_elf64` fixture is used as a stable stand-in whenever it is
+/// unavailable. Both are Linux ELF images, which is all the driver needs.
 fn get_test_binary() -> PathBuf {
-    fixture_path("crackme_case")
+    let crackme = fixture_path("crackme_case");
+    if crackme.exists() {
+        return crackme;
+    }
+    fixture_path("test_target_elf64")
 }
 
 // =========================================================================
@@ -426,7 +435,7 @@ fn test_driver_binary_validation_exhaustive() {
     }
 
     // 2. Directory as binary
-    let err_dir = R2Driver::new("/tmp", None, None, false);
+    let err_dir = R2Driver::new(std::env::temp_dir(), None, None, false);
     assert!(err_dir.is_err());
     match err_dir.unwrap_err() {
         AppError::FileNotFound(msg) => assert!(msg.contains("directory")),

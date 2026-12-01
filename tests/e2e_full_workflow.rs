@@ -38,7 +38,13 @@ fn find_instruction_addr(bin_path: &Path, func_name: &str, pattern: &str) -> (u6
     );
 }
 
+/// End-to-end patching workflow that executes the patched target binary.
+///
+/// The fixture is a Linux ELF, so the runtime verification steps only apply on
+/// Unix hosts. Static analysis and patching are still covered cross-platform by
+/// the sibling tests in this file.
 #[test]
+#[cfg(unix)]
 fn test_tier4_full_agent_unlocking_workflow() {
     let (_temp_dir, temp_bin) = create_temp_fixture(TEST_TARGET);
     let bin_str = temp_bin.to_str().unwrap();

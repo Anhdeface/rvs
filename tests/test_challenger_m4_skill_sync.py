@@ -29,7 +29,8 @@ if str(WORKSPACE_DIR) not in sys.path:
 import rvs_agent_harness as h
 
 LOCAL_SKILL_PATH = WORKSPACE_DIR / "SKILL.md"
-GLOBAL_SKILL_PATH = Path("/home/quanh/.gemini/config/skills/rvs/SKILL.md")
+# Resolved from the user's home directory so the check works on every host.
+GLOBAL_SKILL_PATH = Path.home() / ".gemini" / "config" / "skills" / "rvs" / "SKILL.md"
 
 
 def extract_skill_tools(content: str) -> Dict[str, Dict[str, Any]]:

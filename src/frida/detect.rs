@@ -4,6 +4,7 @@ use std::sync::OnceLock;
 use serde::Deserialize;
 use crate::error::AppError;
 use crate::frida::types::FridaEnvStatus;
+use crate::platform::null_device;
 use crate::r2::driver::sanitize_terminal_output;
 
 #[derive(Debug, Deserialize)]
@@ -83,8 +84,8 @@ fn probe_r2frida_env_uncached() -> FridaEnvStatus {
     cmd.env("TERM", "dumb")
         .env("NO_COLOR", "1")
         .env_remove("R2_NOPLUGINS")
-        .env("RADARE2_RCFILE", "/dev/null")
-        .env("R2_RCFILE", "/dev/null");
+        .env("RADARE2_RCFILE", null_device())
+        .env("R2_RCFILE", null_device());
 
     if let Ok(output) = cmd.output() {
         let raw = sanitize_terminal_output(&String::from_utf8_lossy(&output.stdout));

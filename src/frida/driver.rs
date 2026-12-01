@@ -4,16 +4,12 @@ use std::time::Duration;
 use serde::de::DeserializeOwned;
 use crate::error::AppError;
 use crate::frida::detect::is_r2frida_available;
+use crate::platform::{kill_process_tree, null_device};
 use crate::r2::driver::sanitize_terminal_output;
 use crate::r2::R2Driver;
 
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
-
-#[cfg(unix)]
-extern "C" {
-    fn kill(pid: i32, sig: i32) -> i32;
-}
 
 /// Stateless subprocess driver for radare2 with r2frida dynamic instrumentation.
 #[derive(Debug, Clone)]
@@ -76,8 +72,8 @@ impl FridaDriver {
         cmd.env("TERM", "dumb")
             .env("NO_COLOR", "1")
             .env_remove("R2_NOPLUGINS") // CRITICAL: Omit R2_NOPLUGINS!
-            .env("RADARE2_RCFILE", "/dev/null")
-            .env("R2_RCFILE", "/dev/null")
+            .env("RADARE2_RCFILE", null_device())
+            .env("R2_RCFILE", null_device())
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
@@ -191,10 +187,7 @@ fn execute_subprocess_with_timeout(
             Ok(Some(status)) => break status,
             Ok(None) => {
                 if start.elapsed() >= timeout {
-                    #[cfg(unix)]
-                    unsafe {
-                        kill(-(child.id() as i32), 9);
-                    }
+                    kill_process_tree(child.id());
                     let _ = child.kill();
                     let _ = child.wait();
                     let _ = stdout_handle.join();
@@ -207,10 +200,7 @@ fn execute_subprocess_with_timeout(
                 std::thread::sleep(Duration::from_millis(10));
             }
             Err(e) => {
-                #[cfg(unix)]
-                unsafe {
-                    kill(-(child.id() as i32), 9);
-                }
+                kill_process_tree(child.id());
                 let _ = child.kill();
                 let _ = child.wait();
                 let _ = stdout_handle.join();

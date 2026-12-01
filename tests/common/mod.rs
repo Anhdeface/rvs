@@ -1518,19 +1518,77 @@ pub fn fixture_path(name: &str) -> PathBuf {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let fixture = manifest_dir.join("tests").join("fixtures").join(name);
     if !fixture.exists() {
-        // Run compile script if fixture is missing
-        let compile_script = manifest_dir
-            .join("tests")
-            .join("fixtures")
-            .join("compile_fixtures.sh");
-        if compile_script.exists() {
-            let status = Command::new(&compile_script)
-                .status()
-                .expect("Failed to run compile_fixtures.sh");
-            assert!(status.success(), "compile_fixtures.sh failed");
-        }
+        // Build the missing fixture. The compiled fixtures are Linux ELF
+        // binaries, so they can only be produced by a POSIX toolchain.
+        compile_fixtures();
     }
     fixture
+}
+
+/// Builds the compiled test fixtures when they are missing.
+///
+/// The fixture binaries are Linux ELF images produced by `compile_fixtures.sh`,
+/// so the script is executed through `bash`. On Windows this requires Git Bash
+/// (or WSL) on PATH; when no POSIX shell is available the fixtures cannot be
+/// rebuilt and the caller receives the (missing) path.
+fn compile_fixtures() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let compile_script = manifest_dir
+        .join("tests")
+        .join("fixtures")
+        .join("compile_fixtures.sh");
+    if !compile_script.exists() {
+        return;
+    }
+
+    // Locate a POSIX shell: an explicit override, `sh`/`bash` on PATH, or the
+    // Git-for-Windows bash that ships with a standard Git installation.
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(shell) = std::env::var("RVS_TEST_SHELL") {
+        candidates.push(PathBuf::from(shell));
+    }
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            for name in ["bash", "sh"] {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    candidates.push(candidate);
+                }
+            }
+        }
+    }
+    if cfg!(windows) {
+        // Git for Windows ships bash.exe under the Program Files roots. Derive
+        // them from the environment instead of hardcoding drive letters.
+        let mut roots: Vec<PathBuf> = Vec::new();
+        for key in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
+            if let Ok(dir) = std::env::var(key) {
+                let path = PathBuf::from(dir);
+                if !roots.contains(&path) {
+                    roots.push(path);
+                }
+            }
+        }
+        for root in roots {
+            for rel in ["Git/bin/bash.exe", "Git/usr/bin/bash.exe"] {
+                let candidate = root.join(rel);
+                if candidate.is_file() {
+                    candidates.push(candidate);
+                }
+            }
+        }
+    }
+
+    for shell in candidates {
+        let status = Command::new(&shell)
+            .arg(&compile_script)
+            .status();
+        if let Ok(status) = status {
+            if status.success() {
+                return;
+            }
+        }
+    }
 }
 
 /// Helper to create a temporary copy of a test fixture for mutating/patching tests

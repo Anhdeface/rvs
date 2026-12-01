@@ -114,6 +114,27 @@ impl FridaTarget {
             }
         }
 
+        #[cfg(windows)]
+        {
+            // Windows has no executable bit; a spawn target must be a runnable
+            // image (PE) or a script with an interpreter association.
+            let ext = path
+                .extension()
+                .map(|e| e.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            let runnable = matches!(
+                ext.as_str(),
+                "exe" | "com" | "bat" | "cmd" | "ps1" | "py" | "jar"
+            );
+            if !runnable {
+                return Err(AppError::PermissionDenied(format!(
+                    "Target binary '{}' is not an executable image (extension '{}' is not runnable on Windows)",
+                    path.display(),
+                    if ext.is_empty() { "<none>" } else { &ext }
+                )));
+            }
+        }
+
         let abs_path = std::fs::canonicalize(&path).unwrap_or(path);
         Ok(FridaTarget::Spawn {
             path: abs_path,

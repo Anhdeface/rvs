@@ -74,9 +74,12 @@ def normalize_exit_code(raw_code: int) -> int:
 
 DEFAULT_TIMEOUT_SECONDS: float = 30.0
 
+# `os.name` is the portable platform discriminator: "nt" on Windows, "posix" elsewhere.
+IS_WINDOWS: bool = os.name == "nt"
+
 MCP_PROTOCOL_VERSION: str = "2024-11-05"
 SERVER_NAME: str = "rvs-mcp-server"
-SERVER_VERSION: str = "0.4.3"
+SERVER_VERSION: str = "0.4.4"
 
 # Regex for stripping ANSI escape codes
 ANSI_ESCAPE_RE = re.compile(r"\x1b(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
@@ -120,24 +123,51 @@ class ApiResponseDict(TypedDict, total=False):
 # Environment & Subprocess Management
 # =============================================================================
 
+def _executable_suffixes() -> List[str]:
+    """Executable filename suffixes to probe for a given base name.
+
+    Windows resolves binaries through PATHEXT, so a bare `rvs` does not match
+    `rvs.exe` on disk. POSIX uses the extensionless name only.
+    """
+    if IS_WINDOWS:
+        return ["", ".exe", ".bat", ".cmd"]
+    return [""]
+
+
+def _resolve_executable(base_path: Path) -> Optional[Path]:
+    """Resolve `base_path` to an existing executable, trying platform suffixes."""
+    if base_path.is_file():
+        return base_path
+    for suffix in _executable_suffixes():
+        if not suffix:
+            continue
+        candidate = base_path.with_name(base_path.name + suffix)
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def find_rvs_binary(custom_path: Optional[Union[str, Path]] = None) -> Path:
     """Locate the `rvs` executable across custom path, environment, target builds, and PATH."""
     if custom_path:
         p = Path(custom_path)
-        if p.exists() and os.access(p, os.X_OK):
-            return p.resolve()
+        resolved = _resolve_executable(p)
+        if resolved is not None and os.access(resolved, os.X_OK):
+            return resolved.resolve()
 
     # 1. Check RVS_BIN environment variable
     if "RVS_BIN" in os.environ:
         p = Path(os.environ["RVS_BIN"])
-        if p.exists() and os.access(p, os.X_OK):
-            return p.resolve()
+        resolved = _resolve_executable(p)
+        if resolved is not None and os.access(resolved, os.X_OK):
+            return resolved.resolve()
 
     # 2. Check CARGO_BIN_EXE_rvs
     if "CARGO_BIN_EXE_rvs" in os.environ:
         p = Path(os.environ["CARGO_BIN_EXE_rvs"])
-        if p.exists() and os.access(p, os.X_OK):
-            return p.resolve()
+        resolved = _resolve_executable(p)
+        if resolved is not None and os.access(resolved, os.X_OK):
+            return resolved.resolve()
 
     # 3. Check workspace target directory relative to this script or CWD
     script_dir = Path(__file__).resolve().parent
@@ -148,16 +178,17 @@ def find_rvs_binary(custom_path: Optional[Union[str, Path]] = None) -> Path:
         Path.cwd() / "target" / "debug" / "rvs",
     ]
     for c in candidates:
-        if c.exists() and os.access(c, os.X_OK):
-            return c.resolve()
+        resolved = _resolve_executable(c)
+        if resolved is not None and os.access(resolved, os.X_OK):
+            return resolved.resolve()
 
     # 4. Check system PATH
     which_rvs = shutil.which("rvs")
     if which_rvs:
         return Path(which_rvs).resolve()
 
-    # Default fallback
-    return script_dir / "target" / "debug" / "rvs"
+    # Default fallback (release build, matching the installer layout)
+    return script_dir / "target" / "release" / "rvs"
 
 
 def load_harness_config(custom_path: Optional[Union[str, Path]] = None) -> Dict[str, Any]:
@@ -253,8 +284,9 @@ def get_isolated_environment() -> Dict[str, str]:
     env["TERM"] = "dumb"
     env["NO_COLOR"] = "1"
     env["R2_NOPLUGINS"] = "1"
-    env["RADARE2_RCFILE"] = "/dev/null"
-    env["R2_RCFILE"] = "/dev/null"
+    # Neutral device: "NUL" on Windows, "/dev/null" on POSIX.
+    env["RADARE2_RCFILE"] = "NUL" if IS_WINDOWS else "/dev/null"
+    env["R2_RCFILE"] = "NUL" if IS_WINDOWS else "/dev/null"
     env["CLICOLOR"] = "0"
     return env
 
@@ -325,18 +357,77 @@ def make_timeout_error_envelope(
 _ACTIVE_SUBPROCESS_PGIDS: set[int] = set()
 _SUBPROCESS_REGISTRY_LOCK = threading.RLock()
 
+# =============================================================================
+# Platform Abstraction (Windows / POSIX parity)
+# =============================================================================
+
+# `signal.SIGKILL` does not exist on Windows. SIGTERM is the closest portable
+# "force terminate" signal and is mapped to the Windows terminate action.
+_FORCE_KILL_SIGNAL = getattr(signal, "SIGKILL", signal.SIGTERM)
+
+
+def _kill_process_tree(pid: int) -> None:
+    """Terminate a child process together with its entire descendant tree.
+
+    On POSIX the process group is signalled (`os.killpg`). Windows has no
+    process-group signal, so `taskkill /T /F` walks the process tree instead.
+    Killing only the direct child would leave orphaned radare2 grandchildren.
+    """
+    if pid <= 1:
+        return
+    if IS_WINDOWS:
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL,
+                timeout=10,
+                check=False,
+            )
+        except Exception:
+            pass
+    else:
+        try:
+            os.killpg(os.getpgid(pid), _FORCE_KILL_SIGNAL)
+        except Exception:
+            try:
+                os.kill(pid, _FORCE_KILL_SIGNAL)
+            except Exception:
+                pass
+
+
+def _terminate_process_group(proc: "subprocess.Popen[str]") -> None:
+    """Send a graceful termination request to the child's process group."""
+    if IS_WINDOWS:
+        # Windows has no SIGTERM; `terminate()` maps to TerminateProcess.
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+        return
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+    except Exception:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+
+
+def _force_kill_process_group(proc: "subprocess.Popen[str]") -> None:
+    """Forcefully kill the child's process group."""
+    _kill_process_tree(proc.pid)
+
 
 def _cleanup_lingering_subprocesses() -> None:
-    """Kill all registered active subprocess process groups with SIGKILL."""
+    """Kill all registered active subprocess process groups."""
     with _SUBPROCESS_REGISTRY_LOCK:
         pgids = list(_ACTIVE_SUBPROCESS_PGIDS)
         _ACTIVE_SUBPROCESS_PGIDS.clear()
     for pgid in pgids:
         if pgid > 1:
-            try:
-                os.killpg(pgid, signal.SIGKILL)
-            except Exception:
-                pass
+            _kill_process_tree(pgid)
 
 
 atexit.register(_cleanup_lingering_subprocesses)
@@ -397,27 +488,13 @@ def execute_rvs_subprocess(
             except subprocess.TimeoutExpired:
                 stdout_raw, stderr_raw = "", ""
                 # Graceful termination first (SIGTERM to entire process group)
-                try:
-                    pgid = os.getpgid(proc.pid)
-                    os.killpg(pgid, signal.SIGTERM)
-                except Exception:
-                    try:
-                        proc.terminate()
-                    except Exception:
-                        pass
+                _terminate_process_group(proc)
 
                 try:
                     stdout_raw, stderr_raw = proc.communicate(timeout=0.5)
                 except (subprocess.TimeoutExpired, Exception):
                     # Force kill entire process group if unresponsive (SIGKILL)
-                    try:
-                        pgid = os.getpgid(proc.pid)
-                        os.killpg(pgid, signal.SIGKILL)
-                    except Exception:
-                        try:
-                            proc.kill()
-                        except Exception:
-                            pass
+                    _force_kill_process_group(proc)
 
                     try:
                         stdout_raw, stderr_raw = proc.communicate(timeout=0.5)
@@ -429,14 +506,7 @@ def execute_rvs_subprocess(
                 stderr = sanitize_terminal_output(stderr_raw)
                 return EXIT_TIMEOUT_ERROR, stdout, stderr, duration
             except KeyboardInterrupt:
-                try:
-                    pgid = os.getpgid(proc.pid)
-                    os.killpg(pgid, signal.SIGKILL)
-                except Exception:
-                    try:
-                        proc.kill()
-                    except Exception:
-                        pass
+                _force_kill_process_group(proc)
                 raise
 
             duration = time.time() - start_time
@@ -468,20 +538,15 @@ def execute_rvs_subprocess(
                 try:
                     proc.wait(timeout=0.5)
                 except Exception:
-                    try:
-                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-                    except Exception:
-                        try:
-                            proc.kill()
-                        except Exception:
-                            pass
+                    _force_kill_process_group(proc)
                     try:
                         proc.wait(timeout=0.5)
                     except Exception:
-                        try:
-                            os.waitpid(proc.pid, os.WNOHANG)
-                        except Exception:
-                            pass
+                        if not IS_WINDOWS:
+                            try:
+                                os.waitpid(proc.pid, os.WNOHANG)
+                            except Exception:
+                                pass
 
             with _SUBPROCESS_REGISTRY_LOCK:
                 _ACTIVE_SUBPROCESS_PGIDS.discard(proc.pid)
@@ -6337,7 +6402,7 @@ class RvsHarness:
                 "command": "frida attach",
                 "target": str(f_tgt or attach_id),
                 "timestamp": res.get("timestamp") or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                "format_version": "0.4.3",
+                "format_version": SERVER_VERSION,
                 "execution_time_seconds": res.get("execution_time_seconds", 0.0),
                 "data": data,
                 "warnings": ["r2frida plugin not installed; operating in graceful fallback mode"],
@@ -6434,7 +6499,7 @@ class RvsHarness:
                     "command": "frida spawn",
                     "target": str(spawn_path or target_id),
                     "timestamp": res.get("timestamp") or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                    "format_version": "0.4.3",
+                    "format_version": SERVER_VERSION,
                     "execution_time_seconds": res.get("execution_time_seconds", 0.0),
                     "data": data,
                     "warnings": ["r2frida plugin not installed; operating in graceful fallback mode"],
@@ -6463,7 +6528,7 @@ class RvsHarness:
                     "command": "frida spawn",
                     "target": resolved_path,
                     "timestamp": res.get("timestamp") or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                    "format_version": "0.4.3",
+                    "format_version": SERVER_VERSION,
                     "execution_time_seconds": res.get("execution_time_seconds", 0.0),
                     "data": data,
                     "warnings": ["r2frida plugin not installed; operating in graceful fallback mode"],

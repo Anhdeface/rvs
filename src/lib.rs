@@ -9,6 +9,7 @@ pub mod agent;
 pub mod frida;
 pub mod debug;
 pub mod apk;
+pub mod platform;
 
 pub use cli::{Cli, Commands, FridaCommands, AnalyzeCommands, PatchCommands, AgentCommands, GraphType, GraphFormat, OutputFormat};
 pub use error::AppError;

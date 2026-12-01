@@ -32,7 +32,7 @@ from rvs_agent_harness import (
     EXIT_TIMEOUT_ERROR,
 )
 
-FIXTURES_DIR = Path("/home/quanh/Documents/rvs/tests/fixtures")
+FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
 CRASH_TARGET = FIXTURES_DIR / "crash_target_elf64"
 DECRYPTOR_TARGET = FIXTURES_DIR / "decryptor_target_elf64"
 ANTIDEBUG_TARGET = FIXTURES_DIR / "antidebug_target_elf64"

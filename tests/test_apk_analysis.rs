@@ -3014,6 +3014,7 @@ fn test_tier2_java_version_parsing_adversarial_matrix() {
 }
 
 #[test]
+#[cfg(unix)]
 fn test_tier2_apktool_pipe_drain_large_output_and_reap_zombie() {
     use rvs::apk::run_apktool_decode;
     use std::os::unix::fs::PermissionsExt;
@@ -3088,6 +3089,66 @@ exit 0
                 );
             }
         }
+    }
+
+    // Restore original PATH
+    std::env::set_var("PATH", orig_path);
+}
+
+/// Windows counterpart of the apktool pipe-drain test.
+///
+/// Uses a `.cmd` mock runner that emits >64KB on both streams (exceeding the
+/// Windows pipe buffer) to prove the drain loop never deadlocks, and a hanging
+/// variant to prove the timeout watchdog fires.
+#[test]
+#[cfg(windows)]
+fn test_tier2_apktool_pipe_drain_large_output_and_reap_zombie_windows() {
+    use rvs::apk::run_apktool_decode;
+    use std::time::Duration;
+
+    let apk = raw_apk_fixture();
+    let temp_dir = TempDir::new().unwrap();
+    let mock_bin_dir = temp_dir.path().join("bin");
+    std::fs::create_dir_all(&mock_bin_dir).unwrap();
+
+    let dest_dir = temp_dir.path().join("out_decode");
+    std::fs::create_dir_all(&dest_dir).unwrap();
+
+    // 1. Large output draining (>64KB pipe buffer without deadlock)
+    let mock_apktool = mock_bin_dir.join("apktool.cmd");
+    let script_content = r#"@echo off
+powershell -NoProfile -Command "[Console]::Out.Write('A' * 65536); [Console]::Out.Write(''); [Console]::Error.Write('B' * 65536); [Console]::Error.Write('')"
+exit /b 0
+"#;
+    std::fs::write(&mock_apktool, script_content).unwrap();
+
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let test_path = format!("{};{}", mock_bin_dir.display(), orig_path);
+    std::env::set_var("PATH", &test_path);
+
+    let start_time = std::time::Instant::now();
+    let decode_result = run_apktool_decode(&apk, &dest_dir, true, Some(Duration::from_secs(15)));
+    let elapsed = start_time.elapsed();
+
+    assert!(decode_result.is_ok(), "run_apktool_decode must not deadlock on >64KB output");
+    assert!(elapsed < Duration::from_secs(12), "Should complete rapidly without waiting for timeout");
+
+    // 2. Timeout watchdog must fire on a hanging runner.
+    // `timeout` refuses to run with a redirected stdin, so a loop over
+    // `ping` (a real wall-clock sleep) is used instead.
+    let timeout_script = r#"@echo off
+ping -n 30 127.0.0.1 > nul
+exit /b 0
+"#;
+    std::fs::write(&mock_apktool, timeout_script).unwrap();
+
+    let timeout_result = run_apktool_decode(&apk, &dest_dir, true, Some(Duration::from_millis(500)));
+    assert!(timeout_result.is_err(), "Must return Err on timeout");
+    match timeout_result.err().unwrap() {
+        rvs::error::AppError::Timeout(msg) => {
+            assert!(msg.contains("timed out"), "Expected timeout message, got: {}", msg);
+        }
+        other => panic!("Expected AppError::Timeout, got: {:?}", other),
     }
 
     // Restore original PATH
