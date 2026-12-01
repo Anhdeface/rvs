@@ -75,8 +75,7 @@ pub fn handle_script(
     }
 
     // 4. Execute :eval
-    let cmd_str = format!(":eval {}", js_payload);
-    let raw_output = driver.cmd(&cmd_str)?;
+    let raw_output = driver.cmd_eval_js(&js_payload)?;
 
     let lower = raw_output.to_lowercase();
     if lower.contains("syntaxerror")
@@ -149,8 +148,7 @@ pub fn handle_rpc(
         _ => format!("JSON.stringify(rpc.exports.{}())", trimmed_method),
     };
 
-    let cmd_str = format!(":eval {}", invocation);
-    let raw_output = driver.cmd(&cmd_str)?;
+    let raw_output = driver.cmd_eval_js(&invocation)?;
 
     let lower = raw_output.to_lowercase();
     if lower.contains("error:") || lower.contains("exception") {

@@ -126,12 +126,9 @@ pub fn handle_hook(
     // 4. Driver instantiation
     let driver = FridaDriver::new(parsed_target.to_uri(), cli.quiet)?;
 
-    // 5. Execute :dtf
-    let cmd_str = if let Some(fmt) = format {
-        format!("dtf {} {}", norm_addr, fmt)
-    } else {
-        format!("dtf {}", norm_addr)
-    };
+    // 5. Execute :dt — the plain trace command is used because `dtf`
+    // (argument trace) does not register a hook that `dtj` can enumerate.
+    let cmd_str = format!("dt {}", norm_addr);
 
     let out = driver.cmd(&cmd_str)?;
 
@@ -268,7 +265,7 @@ pub fn handle_hook_return(
         r#"Interceptor.attach(ptr("{}"), {{ onLeave: function(retval) {{ retval.replace(ptr("{}")); }} }});"#,
         norm_addr, trimmed_ret
     );
-    let _ = driver.cmd(&format!(":eval {}", js_code))?;
+    let _ = driver.cmd_eval_js(&js_code)?;
 
     let resp_data = FridaHookReturnResponse {
         target: parsed_target.display_target(),
@@ -328,9 +325,12 @@ pub fn handle_hook_remove(
     if trimmed_id.is_empty() {
         return Err(AppError::InvalidArgument("Hook ID cannot be empty".to_string()));
     }
-    if trimmed_id != "*" && trimmed_id.parse::<u64>().is_err() {
+    // The r2frida trace list identifies hooks by their address, so both a
+    // numeric ID and a hex address are accepted.
+    let is_address = trimmed_id.starts_with("0x") || trimmed_id.starts_with("0X");
+    if trimmed_id != "*" && !is_address && trimmed_id.parse::<u64>().is_err() {
         return Err(AppError::InvalidArgument(format!(
-            "Invalid hook ID '{id}': must be a numeric ID or '*'"
+            "Invalid hook ID '{id}': must be a numeric ID, a hex address, or '*'"
         )));
     }
 

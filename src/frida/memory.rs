@@ -29,11 +29,13 @@ pub fn handle_mem_read(
     let parsed_target = FridaTarget::parse_attach(target)?;
     let driver = FridaDriver::new(parsed_target.to_uri(), cli.quiet)?;
 
+    // The r2frida agent exposes the byte-level accessors on `NativePointer`
+    // (`ptr(addr).readByteArray`), not on the `Memory` namespace.
     let js_code = format!(
         r#"(function() {{
             try {{
                 var p = ptr("{}");
-                var buf = Memory.readByteArray(p, {});
+                var buf = p.readByteArray({});
                 if (!buf) return JSON.stringify({{ error: "Memory read returned null" }});
                 var u8 = new Uint8Array(buf);
                 var hex = "";
@@ -49,7 +51,7 @@ pub fn handle_mem_read(
         norm_addr, len
     );
 
-    let raw_output = driver.cmd(&format!(":eval {}", js_code))?;
+    let raw_output = driver.cmd_eval_js(&js_code)?;
     let val: serde_json::Value = serde_json::from_str(raw_output.trim()).map_err(|_| {
         AppError::MemoryAccessError {
             addr: norm_addr.clone(),
@@ -143,6 +145,8 @@ pub fn handle_mem_write(
     let byte_count = bytes.len();
     let byte_array_str = format!("{:?}", bytes);
 
+    // The r2frida agent exposes the byte-level accessors on `NativePointer`
+    // (`ptr(addr).writeByteArray`), not on the `Memory` namespace.
     let js_code = format!(
         r#"(function() {{
             try {{
@@ -151,8 +155,8 @@ pub fn handle_mem_write(
                 if ({}) {{
                     Memory.protect(p, len, "rwx");
                 }}
-                Memory.writeByteArray(p, {});
-                var readBack = Memory.readByteArray(p, len);
+                p.writeByteArray({});
+                var readBack = p.readByteArray(len);
                 var u8 = new Uint8Array(readBack);
                 var verified = true;
                 var exp = {};
@@ -167,7 +171,7 @@ pub fn handle_mem_write(
         norm_addr, byte_count, protect, byte_array_str, byte_array_str
     );
 
-    let raw_output = driver.cmd(&format!(":eval {}", js_code))?;
+    let raw_output = driver.cmd_eval_js(&js_code)?;
     let val: serde_json::Value = serde_json::from_str(raw_output.trim()).map_err(|_| {
         AppError::MemoryAccessError {
             addr: norm_addr.clone(),
