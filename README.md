@@ -56,9 +56,14 @@ are optional and unlock the corresponding features. Run `./install.sh --diagnost
 
 The installer **never downloads third-party tools**; missing optional ones are only
 reported with manual setup instructions. The only download it performs is the project's
-own pre-built `rvs` binary from its GitHub release (SHA256-verified). Pre-built binaries
+own pre-built `rvs` binary from its GitHub release. Pre-built binaries
 are published for Linux (x86_64, aarch64), macOS (arm64, x86_64) and Windows (x86_64,
 arm64) with every release.
+
+Every binary ships with a SHA256 checksum next to it, and the installer refuses to
+install a binary whose checksum is missing or does not match. A private mirror that
+does not publish checksums needs `--allow-missing-checksum` (`-AllowMissingChecksum`
+on Windows).
 
 ### Binary provenance
 
