@@ -19,7 +19,13 @@ shopt -s inherit_errexit 2>/dev/null || true
 trap 'echo -e "\nAborted by user."; exit 130' INT TERM
 
 # Dynamic directory detection (resolves real physical path for current user/system)
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+# `BASH_SOURCE[0]` does not exist when the script is piped through
+# `curl ... | bash`, so the current directory is used in that case.
+if [[ -n "${BASH_SOURCE[0]:-}" ]]; then
+    SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+else
+    SCRIPT_DIR="$(pwd -P)"
+fi
 REPO_DIR="$SCRIPT_DIR"
 HARNESS_PATH="$REPO_DIR/rvs_agent_harness.py"
 SKILL_SRC="$REPO_DIR/SKILL.md"
