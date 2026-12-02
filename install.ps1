@@ -1,5 +1,5 @@
-﻿# =============================================================================
-# rvs — Windows Setup & Synchronization Tool
+# =============================================================================
+# rvs - Windows Setup & Synchronization Tool
 # =============================================================================
 # PowerShell counterpart of install.sh.
 #
@@ -59,9 +59,20 @@ function Get-HomeDirectory {
 # The script may run straight from the network, without a cloned repository.
 # In that case the sources are not present next to the script, so the harness,
 # the skill and the pre-built binary are kept in a dedicated directory instead.
-$ScriptDir    = Split-Path -Parent $MyInvocation.MyCommand.Path
-$ScriptPath   = $MyInvocation.MyCommand.Path
-$RepoDir      = (Resolve-Path $ScriptDir).Path
+#
+# `$MyInvocation.MyCommand.Path` is empty when the script is piped through
+# `irm | iex`, so the directory is derived from the location of the script
+# only when it exists.
+$ScriptPath = ''
+if ($MyInvocation.MyCommand -and $MyInvocation.MyCommand.Path) {
+    $ScriptPath = $MyInvocation.MyCommand.Path
+}
+if ($ScriptPath) {
+    $ScriptDir = Split-Path -Parent $ScriptPath
+} else {
+    $ScriptDir = (Get-Location).Path
+}
+$RepoDir      = $ScriptDir
 $PythonScript = Join-Path $RepoDir 'rvs_agent_harness.py'
 $SkillSrc     = Join-Path $RepoDir 'SKILL.md'
 $BinaryName   = 'rvs.exe'
@@ -1859,12 +1870,12 @@ function Ensure-StandaloneMode {
     # started from a location that survives the original script.
     $payloadInstaller = Join-Path $PayloadDir 'install.ps1'
     if (Get-ReleaseFile -Tag $tag -Name 'install.ps1' -Destination $payloadInstaller) {
-        # Windows PowerShell 5.1 reads a script without a byte order mark
-        # using the active code page, which would mangle the non-ASCII
-        # characters in the file.
-        $utf8Bom = New-Object System.Text.UTF8Encoding($true)
-        $text = [System.IO.File]::ReadAllText($payloadInstaller)
-        [System.IO.File]::WriteAllText($payloadInstaller, $text, $utf8Bom)
+        # The installer is kept free of a byte order mark and stays ASCII
+        # only, so it loads through `irm | iex` on any console code page.
+        $bytes = [System.IO.File]::ReadAllBytes($payloadInstaller)
+        if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) {
+            [System.IO.File]::WriteAllBytes($payloadInstaller, $bytes[3..($bytes.Length - 1)])
+        }
     } else {
         Write-Warn 'Could not download install.ps1; the MCP server will run directly.'
     }
