@@ -40,7 +40,7 @@ RELEASE_REPO="Anhdeface/rvs"
 # captured once, because the standalone mode later repoints the paths above at
 # the downloaded payload.
 IS_SOURCE_CHECKOUT=false
-if [[ -f "$HARNESS_PATH" && -f "$SKILL_SRC" ]]; then
+if [[ -f "$HARNESS_PATH" && -f "$SKILL_SRC" && -f "$REPO_DIR/Cargo.toml" ]]; then
     IS_SOURCE_CHECKOUT=true
 fi
 
@@ -1669,6 +1669,9 @@ main() {
 
     if [[ "${1:-}" == "--diagnostics" || "${1:-}" == "--check" ]]; then
         print_banner
+        # A network installation has no source checkout next to the script, so
+        # the release payload is fetched first to report the real paths.
+        ensure_standalone_mode >/dev/null 2>&1 || true
         run_preflight_diagnostics true
         exit $?
     fi

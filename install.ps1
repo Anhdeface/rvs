@@ -82,7 +82,8 @@ $PayloadDir   = Join-Path $InstallRoot 'payload'
 # Whether the script was started next to a full source checkout. The value is
 # captured once, because the standalone mode later repoints the paths above at
 # the downloaded payload.
-$IsSourceCheckout = ((Test-Path $PythonScript) -and (Test-Path $SkillSrc))
+$IsSourceCheckout = ((Test-Path $PythonScript) -and (Test-Path $SkillSrc) -and
+                     (Test-Path (Join-Path $RepoDir 'Cargo.toml')))
 
 # -----------------------------------------------------------------------------
 # Output helpers
@@ -1906,6 +1907,9 @@ if ($CheckUpdate) {
 }
 
 if ($Diagnostics) {
+    # A network installation has no source checkout next to the script, so the
+    # release payload is fetched first to report the real paths.
+    Ensure-StandaloneMode | Out-Null
     if (-not (Show-Diagnostics)) { exit 1 }
     exit 0
 }
