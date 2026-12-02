@@ -162,13 +162,23 @@ prompt_input() {
     local var_name="$3"
 
     local input=""
-    if ! read -r -p "$prompt" input; then
-        echo ""
+    # When the script is piped through `curl ... | bash`, stdin carries the
+    # script itself, so the answer has to be read from the terminal instead.
+    if [[ -t 0 ]]; then
+        if ! read -r -p "$prompt" input; then
+            echo ""
+            input="$default_val"
+        fi
+    elif [[ -e /dev/tty ]]; then
+        if ! read -r -p "$prompt" input < /dev/tty; then
+            echo ""
+            input="$default_val"
+        fi
+    else
         input="$default_val"
     fi
     printf -v "$var_name" "%s" "${input:-$default_val}"
 }
-
 # Set AG_* flags once; shared by diagnostics and the setup wizard.
 detect_agents() {
     AG_ANTIGRAVITY=false
@@ -637,7 +647,15 @@ confirm_unreleased_build() {
 
     local accept=""
     printf 'Type "yes, i accept" to build from these unreleased sources: '
-    if ! read -r accept; then
+    # The answer comes from the terminal, not from a piped script.
+    if [[ -t 0 ]]; then
+        read -r accept || accept=""
+    elif [[ -e /dev/tty ]]; then
+        read -r accept < /dev/tty || accept=""
+    else
+        accept=""
+    fi
+    if [[ -z "$accept" ]]; then
         echo ""
         info "Canceled."
         return 1
@@ -821,11 +839,8 @@ manage_rvs_cli_menu() {
         echo "  0) Back"
         echo ""
         local cli_choice=""
-        if ! read -r -p "Select [0-3]: " cli_choice; then
-            echo ""
-            return 0
-        fi
-
+        prompt_input "Select [0-3]: " "" cli_choice
+        [[ -z "$cli_choice" ]] && return 0
         case "$cli_choice" in
             1)
                 build_rvs_binary true local
@@ -1450,10 +1465,10 @@ interactive_menu() {
         echo "0) Exit"
         echo ""
         local main_choice=""
-        if ! read -r -p "Select [0-7]: " main_choice; then
-            echo ""
-            exit 0
-        fi
+        prompt_input "Select [0-7]: " "" main_choice
+        # An empty answer means the terminal gave nothing, so the menu is
+        # shown again instead of ending the installer.
+        [[ -z "$main_choice" ]] && continue
 
         case "$main_choice" in
             1)
