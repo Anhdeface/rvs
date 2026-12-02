@@ -36,7 +36,9 @@ param(
     [switch]$Uninstall,
     [switch]$McpProxy,
     [switch]$CheckUpdate,
-    [switch]$Force
+    [switch]$Force,
+    # A release without a published SHA256 is refused unless this is set.
+    [switch]$AllowMissingChecksum
 )
 
 $ErrorActionPreference = 'Stop'
@@ -86,6 +88,22 @@ $UpdateIntervalSec = 86400
 # Where the standalone installation lives.
 $InstallRoot  = Join-Path (Get-HomeDirectory) '.local\share\rvs'
 $PayloadDir   = Join-Path $InstallRoot 'payload'
+
+# Platform flags. Windows PowerShell 5.1 reports the platform as Win32NT,
+# PowerShell Core as Windows, and a Unix host as Unix. A Unix host running
+# under WSL reports Unix as well, so the Windows paths are not used there.
+# The Platform key only exists on PowerShell Core, so it is probed through
+# the member list, which the strict mode allows.
+$platformKey = ''
+foreach ($member in $PSVersionTable.PSObject.Members) {
+    if ($member.Name -eq 'Platform') { $platformKey = [string]$member.Value }
+}
+$IsUnixHost = ($platformKey -eq 'Unix')
+$IsWindows = ($env:OS -eq 'Windows_NT') -and (-not $IsUnixHost)
+$IsMacOS = $false
+if ($IsUnixHost) {
+    $IsMacOS = ((& uname -s 2>$null) -eq 'Darwin')
+}
 
 # Whether the script was started next to a full source checkout. The value is
 # captured once, because the standalone mode later repoints the paths above at
@@ -225,7 +243,8 @@ function Invoke-GitRemote {
     )
     $git = Get-CommandPath 'git'
     if (-not $git) { return '' }
-    $psi = New-ProcessStartInfo -FilePath $git -Arguments $Arguments
+    # The subcommand is added here so every caller only passes the options.
+    $psi = New-ProcessStartInfo -FilePath $git -Arguments (@('ls-remote') + $Arguments)
     $proc = [System.Diagnostics.Process]::new()
     $proc.StartInfo = $psi
     try {
@@ -437,9 +456,27 @@ function Get-ReleaseBinaryName {
         Maps the current architecture onto the published asset name.
 
         The naming follows install.sh so both installers pull from the same
-        release layout.
+        release layout. The runtime architecture is consulted first because
+        $env:PROCESSOR_ARCHITECTURE reports the emulated architecture under
+        WoW64, and the emulated one is the binary that actually runs.
     #>
-    $arch = $env:PROCESSOR_ARCHITECTURE
+    $arch = ''
+    try {
+        $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
+    } catch {
+        $arch = ''
+    }
+    if (-not $arch) {
+        $arch = $env:PROCESSOR_ARCHITECTURE
+    }
+
+    switch ($arch) {
+        'Arm64' { return 'rvs-windows-arm64.exe' }
+        'X64'   { return 'rvs-windows-x86_64.exe' }
+        'AMD64' { return 'rvs-windows-x86_64.exe' }
+    }
+
+    # Unknown architecture: fall back to the environment variable.
     if ($arch -match 'ARM64') { return 'rvs-windows-arm64.exe' }
     return 'rvs-windows-x86_64.exe'
 }
@@ -559,21 +596,32 @@ function Install-PrebuiltBinary {
         return $false
     }
 
-    # Supply-chain check: verify the published SHA256 when it is published.
-    # Mirrors the checksum verification in install.sh.
+    # Supply-chain check: the published SHA256 must match. A missing checksum
+    # is an error unless the user explicitly allows an unverified download.
     try {
         Invoke-WebRequest -Uri "$url.sha256" -OutFile $shaTmp -UseBasicParsing -TimeoutSec 20 -ErrorAction Stop
         $expected = ((Get-Content $shaTmp -Raw).Trim() -split '\s+')[0]
         $actual = (Get-FileHash -Path $tmp -Algorithm SHA256).Hash.ToLower()
-        if ($expected -and $actual -and $expected.ToLower() -ne $actual) {
+        if (-not $expected -or -not $actual) {
+            Write-Err 'Could not read the published SHA256.'
+            Remove-Item $tmp, $shaTmp -Force -ErrorAction SilentlyContinue
+            return $false
+        }
+        if ($expected.ToLower() -ne $actual) {
             Write-Err "Checksum mismatch for $asset. Download discarded."
             Remove-Item $tmp, $shaTmp -Force -ErrorAction SilentlyContinue
             return $false
         }
         Write-Success 'Checksum verified.'
     } catch {
-        # No checksum published: the binary is still the official release asset.
-        Write-Warn 'No SHA256 published for this asset; skipping checksum verification.'
+        # No checksum published for this asset.
+        if ($AllowMissingChecksum) {
+            Write-Warn 'No SHA256 published for this asset; continuing without verification.'
+        } else {
+            Write-Err 'No SHA256 published for this asset; refusing to install an unverified binary.'
+            Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+            return $false
+        }
     } finally {
         Remove-Item $shaTmp -Force -ErrorAction SilentlyContinue
     }
@@ -815,13 +863,33 @@ function Show-RvsVersion {
 # -----------------------------------------------------------------------------
 # 3. Agent detection & MCP configuration
 # -----------------------------------------------------------------------------
+function Get-ClaudeDesktopConfigPath {
+    <#
+        The Claude Desktop configuration file.
+
+        Windows keeps it under %APPDATA%, macOS under ~/Library/Application
+        Support and Linux under ~/.config.
+    #>
+    if ($IsWindows) {
+        $appData = $env:APPDATA
+        if ($appData) {
+            return (Join-Path $appData 'Claude\claude_desktop_config.json')
+        }
+        return (Join-Path (Get-HomeDirectory) 'AppData\Roaming\Claude\claude_desktop_config.json')
+    }
+    if ($IsMacOS) {
+        return (Join-Path (Get-HomeDirectory) 'Library\Application Support\Claude\claude_desktop_config.json')
+    }
+    return (Join-Path (Get-HomeDirectory) '.config\Claude\claude_desktop_config.json')
+}
+
 function Get-DetectedAgents {
     $userHome = Get-HomeDirectory
     $agents = @{}
 
     $agents['Antigravity'] = Test-Path (Join-Path $userHome '.gemini')
-    $agents['Claude'] = (Test-Path (Join-Path $userHome '.config\Claude')) -or
-                         (Test-Path (Join-Path $userHome 'Library\Application Support\Claude')) -or
+    $agents['Claude'] = (Test-Path (Split-Path -Parent (Get-ClaudeDesktopConfigPath))) -or
+                         (Test-Path (Join-Path $userHome '.config\Claude')) -or
                          [bool](Get-CommandPath 'claude')
     $agents['Cursor'] = (Test-Path (Join-Path $userHome '.cursor')) -or
                         (Test-Path (Join-Path $userHome '.config\Cursor')) -or
@@ -1179,7 +1247,7 @@ function Configure-Agents {
                 Write-Success 'Antigravity configured.'
             }
             'Claude' {
-                $cfg = Join-Path $userHome '.config\Claude\claude_desktop_config.json'
+                $cfg = Get-ClaudeDesktopConfigPath
                 if ((Test-Path (Split-Path -Parent $cfg)) -or (Test-Path $cfg)) {
                     Merge-McpConfig -ConfigPath $cfg -Cmd $spec.Command -ArgsJson $spec.ArgsJson | Out-Null
                 }
@@ -1416,7 +1484,10 @@ function Invoke-DailyUpdateCheck {
         machine. The remote is inspected; nothing is downloaded or changed.
     #>
     if (-not (Test-Path $CacheDir)) { New-Item -ItemType Directory -Force -Path $CacheDir | Out-Null }
-    $now = [int][double]::Parse((Get-Date -UFormat %s))
+    # The epoch seconds are taken from the API instead of the date format,
+    # because the format string honours the locale and would produce a
+    # decimal separator that [double]::Parse rejects.
+    $now = [int][DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
     $last = 0
     if (Test-Path $LastCheck) {
         $raw = (Get-Content $LastCheck -Raw -ErrorAction SilentlyContinue).Trim()
@@ -1556,7 +1627,8 @@ function Uninstall-Rvs {
     Remove-Item (Join-Path $userHome '.gemini\antigravity-cli\mcp\rvs') -Recurse -Force -ErrorAction SilentlyContinue
     Remove-SkillLink (Join-Path $userHome '.gemini\config\skills\rvs')
 
-    Remove-McpEntry (Join-Path $userHome '.config\Claude\claude_desktop_config.json')
+    # Claude Desktop keeps its configuration under %APPDATA% on Windows.
+    Remove-McpEntry (Get-ClaudeDesktopConfigPath)
     Remove-SkillLink (Join-Path $userHome '.claude\skills\rvs')
 
     Remove-McpEntry (Join-Path $userHome '.cursor\mcp.json')
@@ -1573,6 +1645,16 @@ function Uninstall-Rvs {
     Remove-Item $RvsShim -Force -ErrorAction SilentlyContinue
     Remove-Item $ManualConfig -Force -ErrorAction SilentlyContinue
     Remove-Item $CacheDir -Recurse -Force -ErrorAction SilentlyContinue
+
+    # The standalone payload holds the binary, the harness and the skill. It
+    # is only removed when the script is not running from inside it, so an
+    # uninstall launched from the payload cannot delete itself halfway.
+    $scriptInsidePayload = $ScriptPath -and
+                           ($ScriptPath.StartsWith($PayloadDir, [System.StringComparison]::OrdinalIgnoreCase))
+    if (-not $scriptInsidePayload) {
+        Remove-Item $InstallRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
+
     Write-Success 'rvs removed.'
 }
 
@@ -1774,18 +1856,6 @@ function Get-ReleaseFile {
     }
 }
 
-function Get-ReleaseBinaryName {
-    <#
-        The published asset name for the current platform.
-    #>
-    $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
-    switch ($arch) {
-        'X64'   { return 'rvs-windows-x86_64.exe' }
-        'Arm64' { return 'rvs-windows-arm64.exe' }
-        default { return $null }
-    }
-}
-
 function Install-StandaloneBinary {
     <#
         Fetches the pre-built binary of a release into the standalone
@@ -1818,14 +1888,25 @@ function Install-StandaloneBinary {
         Invoke-WebRequest -Uri "$url.sha256" -OutFile $shaTmp -UseBasicParsing -TimeoutSec 30 -ErrorAction Stop
         $expected = ((Get-Content $shaTmp -Raw).Trim() -split '\s+')[0]
         $actual = (Get-FileHash -Path $tmp -Algorithm SHA256).Hash.ToLower()
-        if ($expected -and $actual -and $expected.ToLower() -ne $actual) {
+        if (-not $expected -or -not $actual) {
+            Write-Err 'Could not read the published SHA256.'
+            Remove-Item $tmp, $shaTmp -Force -ErrorAction SilentlyContinue
+            return $false
+        }
+        if ($expected.ToLower() -ne $actual) {
             Write-Err "Checksum mismatch for $asset. Download discarded."
             Remove-Item $tmp, $shaTmp -Force -ErrorAction SilentlyContinue
             return $false
         }
         Write-Success 'Checksum verified.'
     } catch {
-        Write-Warn 'No SHA256 published for this asset; skipping checksum verification.'
+        if ($AllowMissingChecksum) {
+            Write-Warn 'No SHA256 published for this asset; continuing without verification.'
+        } else {
+            Write-Err 'No SHA256 published for this asset; refusing to install an unverified binary.'
+            Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+            return $false
+        }
     } finally {
         Remove-Item $shaTmp -Force -ErrorAction SilentlyContinue
     }

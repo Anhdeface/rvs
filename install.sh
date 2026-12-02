@@ -50,6 +50,10 @@ if [[ -f "$HARNESS_PATH" && -f "$SKILL_SRC" && -f "$REPO_DIR/Cargo.toml" ]]; the
     IS_SOURCE_CHECKOUT=true
 fi
 
+# A release without a published SHA256 is refused unless the user passes
+# --allow-missing-checksum.
+ALLOW_MISSING_CHECKSUM=false
+
 # Formatting
 C_RESET=$'\033[0m'
 C_BOLD=$'\033[1m'
@@ -527,11 +531,12 @@ download_prebuilt_binary() {
     mkdir -p -m 755 "$REPO_DIR/target/release"
     local temp_bin="$REPO_DIR/target/release/rvs.tmp.$$"
 
-    if run_with_timeout 10 curl -fsSL -o "$temp_bin" "$download_url" 2>/dev/null; then
-        # Supply-chain integrity check: verify SHA256 when the release
-        # publishes it alongside the binary.
+    if run_with_timeout 120 curl -fsSL -o "$temp_bin" "$download_url" 2>/dev/null; then
+        # Supply-chain integrity check: the SHA256 published next to the
+        # binary must match. A missing checksum is an error unless the user
+        # explicitly allows an unverified download.
         local temp_sha="${temp_bin}.sha256"
-        if run_with_timeout 5 curl -fsSL -o "$temp_sha" "$checksum_url" 2>/dev/null; then
+        if run_with_timeout 15 curl -fsSL -o "$temp_sha" "$checksum_url" 2>/dev/null; then
             local expected_hash actual_hash
             expected_hash=$(awk '{print $1}' "$temp_sha" 2>/dev/null || true)
             if command -v sha256sum &>/dev/null; then
@@ -541,17 +546,26 @@ download_prebuilt_binary() {
             fi
 
             rm -f "$temp_sha"
-            if [[ -n "$expected_hash" && -n "$actual_hash" && "$expected_hash" != "$actual_hash" ]]; then
+            if [[ -z "$expected_hash" || -z "$actual_hash" ]]; then
+                error "Could not read the published SHA256 for $os_arch."
+                rm -f "$temp_bin"
+                return 1
+            fi
+            if [[ "$expected_hash" != "$actual_hash" ]]; then
                 error "Checksum mismatch for $download_url"
                 rm -f "$temp_bin"
                 return 1
             fi
             info "Checksum verified."
-        else
-            # No checksum published for this asset; the binary is still the
-            # official release artifact.
+        elif [[ "$ALLOW_MISSING_CHECKSUM" == true ]]; then
+            # The user accepted an unverified download.
             rm -f "$temp_sha"
-            warn "No SHA256 published for $os_arch; skipping checksum verification."
+            warn "No SHA256 published for $os_arch; continuing without verification."
+        else
+            rm -f "$temp_sha"
+            error "No SHA256 published for $os_arch; refusing to install an unverified binary."
+            rm -f "$temp_bin"
+            return 1
         fi
 
         # Provenance check: the binary itself records the commit it was built
@@ -904,16 +918,18 @@ configure_test_suite_sparse() {
 # 5. Manual Setup Export (Zero automated modifications)
 # =============================================================================
 export_manual_mcp_config() {
-    # Dynamically generated config with exact local user paths
+    # Dynamically generated config with exact local user paths. The path is
+    # passed through jq so a directory containing quotes or backslashes cannot
+    # break the JSON.
+    local args_json
+    args_json=$(jq -cn --arg harness "$HARNESS_PATH" '[$harness, "--mcp"]') || return 0
+
     cat << JSON_EOF > "$MANUAL_CONFIG_FILE"
 {
   "mcpServers": {
     "rvs": {
       "command": "python3",
-      "args": [
-        "$HARNESS_PATH",
-        "--mcp"
-      ]
+      "args": $args_json
     }
   }
 }
@@ -959,15 +975,20 @@ attach_skill_to_dir() {
 
 get_mcp_cmd_and_args() {
     local use_lazy="$1"
-    # The lazy mode proxies through this script. It is only available when the
-    # script runs next to a source checkout; a standalone installation has no
-    # copy of the installer in its payload and uses the direct mode instead.
-    if [[ "$use_lazy" == true && -f "$REPO_DIR/install.sh" ]]; then
+    # The lazy mode proxies through this script. It is only available in a
+    # source checkout: a standalone installation has no repository, so the
+    # daily sync check would have nothing to compare against. Both installers
+    # start the harness directly in that case.
+    if [[ "$use_lazy" == true && "$IS_SOURCE_CHECKOUT" == true ]]; then
         echo "$REPO_DIR/install.sh"
         echo '["--mcp-proxy"]'
     else
+        # The path is escaped by jq so a directory containing quotes or
+        # backslashes cannot break the JSON.
+        local args_json
+        args_json=$(jq -cn --arg harness "$HARNESS_PATH" '[$harness, "--mcp"]') || args_json='[]'
         echo "python3"
-        echo "[\"$HARNESS_PATH\", \"--mcp\"]"
+        echo "$args_json"
     fi
 }
 
@@ -1319,6 +1340,7 @@ perform_uninstall() {
     rm -rf "$HOME/.claude/skills/rvs"
 
     remove_legacy_mcp_entry "$HOME/.cursor/mcp.json"
+    rm -rf "$HOME/.cursor/skills/rvs"
 
     remove_opencode_mcp_server "$OPENCODE_CONFIG_DIR/opencode.json"
     remove_opencode_mcp_server "$OPENCODE_CONFIG_DIR/opencode.jsonc"
@@ -1326,6 +1348,13 @@ perform_uninstall() {
 
     rm -f "$HOME/.local/bin/rvs" "$MANUAL_CONFIG_FILE"
     rm -rf "$CACHE_DIR"
+
+    # The standalone payload holds the binary, the harness and the skill. It
+    # is only removed when the script is not running from inside it, so an
+    # uninstall launched from the payload cannot delete itself halfway.
+    if [[ "$SCRIPT_DIR" != "$INSTALL_ROOT"* ]]; then
+        rm -rf "$INSTALL_ROOT"
+    fi
 
     success "rvs removed."
 }
@@ -1627,15 +1656,25 @@ download_standalone_binary() {
             actual_hash=$(shasum -a 256 "$temp_bin" | awk '{print $1}')
         fi
         rm -f "$temp_sha"
-        if [[ -n "$expected_hash" && -n "$actual_hash" && "$expected_hash" != "$actual_hash" ]]; then
+        if [[ -z "$expected_hash" || -z "$actual_hash" ]]; then
+            error "Could not read the published SHA256 for $os_arch."
+            rm -f "$temp_bin"
+            return 1
+        fi
+        if [[ "$expected_hash" != "$actual_hash" ]]; then
             error "Checksum mismatch for $download_url"
             rm -f "$temp_bin"
             return 1
         fi
         info "Checksum verified."
+    elif [[ "$ALLOW_MISSING_CHECKSUM" == true ]]; then
+        rm -f "$temp_sha"
+        warn "No SHA256 published for $os_arch; continuing without verification."
     else
         rm -f "$temp_sha"
-        warn "No SHA256 published for $os_arch; skipping checksum verification."
+        error "No SHA256 published for $os_arch; refusing to install an unverified binary."
+        rm -f "$temp_bin"
+        return 1
     fi
 
     mv -f "$temp_bin" "$RVS_BIN"
@@ -1678,6 +1717,16 @@ ensure_standalone_mode() {
 # 12. Entrypoint
 # =============================================================================
 main() {
+    # The checksum override is accepted in any position.
+    local args=()
+    for arg in "$@"; do
+        case "$arg" in
+            --allow-missing-checksum) ALLOW_MISSING_CHECKSUM=true ;;
+            *) args+=("$arg") ;;
+        esac
+    done
+    set -- "${args[@]+"${args[@]}"}"
+
     if [[ "${1:-}" == "--mcp-proxy" ]]; then
         run_mcp_launcher
         exit 0
