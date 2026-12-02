@@ -32,6 +32,10 @@ installs a CLI shim at `~/.local/bin/rvs`. Nothing is compiled and no repository
 is cloned. Files land in `~/.local/share/rvs` (`%USERPROFILE%\.local\share\rvs`
 on Windows).
 
+On Windows the installer adds `%USERPROFILE%\.local\bin` to your user `PATH`, so
+open a new terminal before calling `rvs`. The commands above run the interactive
+menu; pass `-Diagnostics` or `--diagnostics` for a non-interactive report.
+
 **From a source checkout** — needed only if you want to modify the code:
 
 ```bash
