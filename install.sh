@@ -30,6 +30,20 @@ PENDING_UPDATE_FILE="$CACHE_DIR/pending_update"
 MANUAL_CONFIG_FILE="$REPO_DIR/rvs_mcp_config.json"
 OPENCODE_CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/opencode"
 
+# Where the standalone installation lives. A user who runs the installer
+# straight from the network never clones the repository, so the harness, the
+# skill and the binary are kept in a dedicated directory instead.
+INSTALL_ROOT="${XDG_DATA_HOME:-$HOME/.local/share}/rvs"
+RELEASE_REPO="Anhdeface/rvs"
+
+# Whether the script was started next to a full source checkout. The value is
+# captured once, because the standalone mode later repoints the paths above at
+# the downloaded payload.
+IS_SOURCE_CHECKOUT=false
+if [[ -f "$HARNESS_PATH" && -f "$SKILL_SRC" ]]; then
+    IS_SOURCE_CHECKOUT=true
+fi
+
 # Formatting
 C_RESET=$'\033[0m'
 C_BOLD=$'\033[1m'
@@ -651,6 +665,17 @@ build_rvs_binary() {
     local mode="${2:-auto}"
     local head exact_tag
 
+    # A standalone installation has no source checkout, so there is nothing
+    # to compile. The release binary is already in place.
+    if ! has_source_checkout; then
+        if [[ -f "$RVS_BIN" ]]; then
+            info "Using the release binary: $RVS_BIN"
+            return 0
+        fi
+        warn "No release binary at $RVS_BIN. Re-run the installer to fetch it."
+        return 1
+    fi
+
     unreleased_build_context
     head="$UNRELEASED_HEAD"
     exact_tag=$(repo_exact_tag)
@@ -913,7 +938,10 @@ attach_skill_to_dir() {
 
 get_mcp_cmd_and_args() {
     local use_lazy="$1"
-    if [[ "$use_lazy" == true ]]; then
+    # The lazy mode proxies through this script. It is only available when the
+    # script runs next to a source checkout; a standalone installation has no
+    # copy of the installer in its payload and uses the direct mode instead.
+    if [[ "$use_lazy" == true && -f "$REPO_DIR/install.sh" ]]; then
         echo "$REPO_DIR/install.sh"
         echo '["--mcp-proxy"]'
     else
@@ -1478,7 +1506,155 @@ interactive_menu() {
 }
 
 # =============================================================================
-# 11. Entrypoint
+# 11. Standalone installation
+# =============================================================================
+# The installer can run straight from the network, without a cloned
+# repository. In that case the sources are not present next to the script, so
+# the harness, the skill and the pre-built binary are fetched into a dedicated
+# directory and used from there. Everything else stays identical.
+
+# True when the script runs next to a full source checkout.
+has_source_checkout() {
+    [[ "$IS_SOURCE_CHECKOUT" == true ]]
+}
+
+# Resolves the latest published release tag. The redirect of the releases page
+# points at the tag, so no API call and no rate limit is involved.
+resolve_latest_tag() {
+    local url
+    url=$(run_with_timeout 10 curl -fsSL -o /dev/null -w '%{url_effective}' \
+        "https://github.com/${RELEASE_REPO}/releases/latest" 2>/dev/null || true)
+    [[ "$url" == *"/releases/tag/"* ]] || return 1
+    local tag="${url##*/releases/tag/}"
+    [[ "$tag" =~ ^v?[0-9]+(\.[0-9]+)*([a-zA-Z0-9._-]+)?$ ]] || return 1
+    printf '%s' "$tag"
+}
+
+# Downloads a single file of a release into the standalone directory.
+download_release_file() {
+    local tag="$1" name="$2" dest="$3"
+    local url="https://raw.githubusercontent.com/${RELEASE_REPO}/${tag}/${name}"
+    run_with_timeout 30 curl -fsSL -o "$dest" "$url" 2>/dev/null
+}
+
+# Prepares the standalone installation directory and returns the paths the
+# rest of the script has to use.
+setup_standalone_layout() {
+    local tag="$1"
+    local root="$INSTALL_ROOT"
+    local payload="$root/payload"
+
+    mkdir -p -m 755 "$payload" || return 1
+
+    log "Fetching the release payload ($tag)..."
+    if ! download_release_file "$tag" "rvs_agent_harness.py" "$payload/rvs_agent_harness.py"; then
+        error "Could not download rvs_agent_harness.py for $tag."
+        return 1
+    fi
+    if ! download_release_file "$tag" "SKILL.md" "$payload/SKILL.md"; then
+        error "Could not download SKILL.md for $tag."
+        return 1
+    fi
+    # The installer is part of the payload so the lazy MCP proxy can be
+    # started from a location that survives the original script.
+    if ! download_release_file "$tag" "install.sh" "$payload/install.sh"; then
+        warn "Could not download install.sh for $tag; the MCP server will run directly."
+    else
+        chmod 755 "$payload/install.sh"
+    fi
+
+    REPO_DIR="$payload"
+    HARNESS_PATH="$REPO_DIR/rvs_agent_harness.py"
+    SKILL_SRC="$REPO_DIR/SKILL.md"
+    RVS_BIN="$REPO_DIR/rvs"
+    MANUAL_CONFIG_FILE="$REPO_DIR/rvs_mcp_config.json"
+    return 0
+}
+
+# Fetches the pre-built binary of a release into the standalone directory.
+# The release binary is what makes a source checkout unnecessary.
+download_standalone_binary() {
+    local tag="$1"
+    local os_arch=""
+
+    case "$(uname -s)-$(uname -m)" in
+        Linux-x86_64)   os_arch="linux-x86_64" ;;
+        Linux-aarch64)  os_arch="linux-aarch64" ;;
+        Darwin-arm64)   os_arch="macos-arm64" ;;
+        Darwin-x86_64)  os_arch="macos-x86_64" ;;
+        *)              return 1 ;;
+    esac
+
+    local base_url="https://github.com/${RELEASE_REPO}/releases/download/${tag}"
+    local download_url="${base_url}/rvs-${os_arch}"
+    local temp_bin="${INSTALL_ROOT}/rvs.download.$$"
+
+    log "Downloading pre-built binary ($os_arch)..."
+    if ! run_with_timeout 60 curl -fsSL -o "$temp_bin" "$download_url" 2>/dev/null; then
+        rm -f "$temp_bin"
+        return 1
+    fi
+
+    # The release publishes a checksum next to every binary.
+    local temp_sha="${temp_bin}.sha256"
+    if run_with_timeout 15 curl -fsSL -o "$temp_sha" "${download_url}.sha256" 2>/dev/null; then
+        local expected_hash actual_hash=""
+        expected_hash=$(awk '{print $1}' "$temp_sha" 2>/dev/null || true)
+        if command -v sha256sum &>/dev/null; then
+            actual_hash=$(sha256sum "$temp_bin" | awk '{print $1}')
+        elif command -v shasum &>/dev/null; then
+            actual_hash=$(shasum -a 256 "$temp_bin" | awk '{print $1}')
+        fi
+        rm -f "$temp_sha"
+        if [[ -n "$expected_hash" && -n "$actual_hash" && "$expected_hash" != "$actual_hash" ]]; then
+            error "Checksum mismatch for $download_url"
+            rm -f "$temp_bin"
+            return 1
+        fi
+        info "Checksum verified."
+    else
+        rm -f "$temp_sha"
+        warn "No SHA256 published for $os_arch; skipping checksum verification."
+    fi
+
+    mv -f "$temp_bin" "$RVS_BIN"
+    chmod 755 "$RVS_BIN"
+    success "Binary downloaded: $RVS_BIN"
+    return 0
+}
+
+# Switches the script into standalone mode when it does not run next to a
+# source checkout. Returns 0 when the standalone layout is ready.
+ensure_standalone_mode() {
+    has_source_checkout && return 0
+
+    local tag="${RVS_RELEASE_TAG:-}"
+    if [[ -z "$tag" ]]; then
+        tag=$(resolve_latest_tag) || {
+            error "Could not determine the latest release of ${RELEASE_REPO}."
+            return 1
+        }
+    fi
+    RVS_RELEASE_TAG="$tag"
+
+    setup_standalone_layout "$tag" || return 1
+
+    # A binary from a previous run is kept when the release does not publish
+    # one for this platform, so an interrupted installation stays usable.
+    if [[ -f "$RVS_BIN" ]]; then
+        info "Using the existing release binary: $RVS_BIN"
+        return 0
+    fi
+
+    download_standalone_binary "$tag" || {
+        error "No pre-built binary is published for $tag on this platform."
+        return 1
+    }
+    return 0
+}
+
+# =============================================================================
+# 12. Entrypoint
 # =============================================================================
 main() {
     if [[ "${1:-}" == "--mcp-proxy" ]]; then
@@ -1499,6 +1675,12 @@ main() {
 
     print_banner
 
+    # A network installation has no source checkout next to the script, so the
+    # release payload is fetched first.
+    if ! ensure_standalone_mode; then
+        exit 1
+    fi
+
     # Pre-flight diagnostic layer: only notifies, never auto-installs
     if ! run_preflight_diagnostics true; then
         exit 1
@@ -1508,3 +1690,4 @@ main() {
 }
 
 main "$@"
+

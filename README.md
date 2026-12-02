@@ -16,6 +16,24 @@ Code, Cursor, OpenCode) and security researchers.
 
 ## Installation
 
+**One line — no clone, no build:**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Anhdeface/rvs/main/install.sh | bash
+```
+
+```powershell
+irm https://raw.githubusercontent.com/Anhdeface/rvs/main/install.ps1 | iex
+```
+
+The installer fetches the published pre-built binary for your platform, the MCP
+harness and `SKILL.md`, then registers the MCP server with your AI agents and
+installs a CLI shim at `~/.local/bin/rvs`. Nothing is compiled and no repository
+is cloned. Files land in `~/.local/share/rvs` (`%USERPROFILE%\.local\share\rvs`
+on Windows).
+
+**From a source checkout** — needed only if you want to modify the code:
+
 ```bash
 git clone https://github.com/Anhdeface/rvs.git
 cd rvs
@@ -27,10 +45,6 @@ git clone https://github.com/Anhdeface/rvs.git
 cd rvs
 .\install.ps1         # Windows
 ```
-
-The installer checks prerequisites, builds the `rvs` binary, installs a CLI shim
-(`~/.local/bin/rvs`), exports MCP tool schemas, registers the server with the detected
-AI agents, and attaches `SKILL.md` to each one.
 
 **Requirements:** Python 3.9+, Git and jq are required. Java, Apktool, radare2 and Cargo
 are optional and unlock the corresponding features. Run `./install.sh --diagnostics` or
@@ -44,11 +58,11 @@ arm64) with every release.
 
 ### Binary provenance
 
-The binary records the exact commit it was built from (`rvs build-info`). The installers
-compare that commit with `git rev-parse HEAD` of your checkout, so a downloaded binary
-is only used when it provably matches your sources. Version numbers are deliberately
-not used for this: the project may change without a version bump, so two different
-commits can carry the same version.
+The binary records the exact commit it was built from (`rvs build-info`). In a source
+checkout the installers compare that commit with `git rev-parse HEAD`, so a downloaded
+binary is only used when it provably matches your sources. Version numbers are
+deliberately not used for this: the project may change without a version bump, so two
+different commits can carry the same version.
 
 - Checkout sits exactly on a release tag → the published binary is used.
 - Checkout is ahead of the nearest release tag → a local build is required, and the
@@ -94,7 +108,8 @@ Alternatively drop the JAR next to the engine: `<repo>\apktool.jar`.
 
 ## MCP Configuration
 
-The installer writes these files for you:
+The installer registers the server with every detected agent. These are the files
+it writes:
 
 | Agent | Config path | Server key |
 |:---|:---|:---|
@@ -104,34 +119,20 @@ The installer writes these files for you:
 | Cursor | `~/.cursor/mcp.json` | `mcpServers` |
 | OpenCode | `~/.config/opencode/opencode.json` | `mcp.servers` |
 
-Manual entry looks like this (use `python3` on Linux/macOS, `python` on Windows, and
-Windows path separators):
+Manual entry, if you ever need it (use `python3` on Linux/macOS, `python` on Windows):
 
 ```json
 {
   "mcpServers": {
     "rvs": {
       "command": "python3",
-      "args": ["/absolute/path/to/rvs/rvs_agent_harness.py", "--mcp"]
+      "args": ["/absolute/path/to/rvs_agent_harness.py", "--mcp"]
     }
   }
 }
 ```
 
-OpenCode uses the nested form instead:
-
-```json
-{
-  "mcp": {
-    "servers": {
-      "rvs": {
-        "command": "python3",
-        "args": ["/absolute/path/to/rvs/rvs_agent_harness.py", "--mcp"]
-      }
-    }
-  }
-}
-```
+OpenCode nests the entry under `mcp.servers` instead of `mcpServers`.
 
 ---
 
@@ -220,7 +221,6 @@ Parameter schemas and per-tool CLI equivalents are served over MCP. Run
 
 ## CLI Examples
 
-### Native binary analysis
 ```bash
 # Triage mitigations and function complexity
 rvs -f ./crackme -c agent triage
@@ -234,28 +234,14 @@ rvs -f ./crackme -c dynamic emulate sym.validate_key --steps 50 --reg rdi=0x1337
 
 # Patch an instruction (writes a .bak backup)
 rvs -f ./crackme patch instruction --addr 0x1180 --assembly "jmp 0x1195" --backup
-```
 
-### Android APK analysis
-```bash
-# Package overview and multi-language detection
+# Android APK: overview, unpack, DEX search, native libs, signature
 rvs apk inspect app.apk -c
-
-# Unpack into a structured directory
 rvs apk unpack app.apk --output ./unpacked_app
-
-# Search classes, disassemble Dalvik bytecode, format Smali
 rvs apk dex app.apk --class "MainActivity" --disasm --smali -c
-
-# Native libraries and JNI entry points for arm64-v8a
 rvs apk so app.apk --abi arm64-v8a --xrefs -c
-
-# Verify signing block and certificate fingerprints
 rvs apk signature app.apk --verify -c
-```
 
-### Debugging & live instrumentation
-```bash
 # ptrace debugger session (Linux)
 rvs dynamic debug spawn ./crackme
 rvs dynamic debug bp <SESSION_ID> 0x1180 --action add
@@ -274,15 +260,18 @@ Global flags: `-f/--file`, `-c/--compact` (agent-optimized JSON, ~60–75% small
 
 ## Exit Codes
 
-| Exit Code | Identifier | Meaning | Remediation |
-|:---:|:---|:---|:---|
-| `0` | `SUCCESS` | Operation finished successfully. | None required. |
-| `1` | `INVALID_ARGUMENT` | Malformed CLI arguments, invalid hex syntax, or missing arguments. | Verify `0x` hex prefixes, instruction syntax, or required flags. |
-| `2` | `FILE_ERROR` | File not found, permission denied, or zero-byte target. | Check file path and filesystem permissions (`chmod +rx`). |
-| `3` | `ANALYSIS_ERROR` | Symbol not found, disassembly failure, or emulation fault. | Verify symbol names with `rvs_symbols` or valid code offsets. |
-| `4` | `PATCH_ERROR` | Assembly error, string length overflow, or patch verification failure. | Check replacement length against original or instruction size. |
-| `5` | `TIMEOUT_ERROR` | Execution exceeded specified timeout deadline. | Reduce instruction count / step budget or increase `--timeout`. |
-| `6` | `INTERNAL_ERROR` | Subprocess pipe error, crash, or driver fault. | Check system dependencies (`r2`, `frida`) and host capabilities. |
+| Code | Identifier | Meaning |
+|:---:|:---|:---|
+| `0` | `SUCCESS` | Operation finished successfully. |
+| `1` | `INVALID_ARGUMENT` | Malformed arguments, invalid hex syntax, or missing flags. |
+| `2` | `FILE_ERROR` | File not found, permission denied, or zero-byte target. |
+| `3` | `ANALYSIS_ERROR` | Symbol not found, disassembly failure, or emulation fault. |
+| `4` | `PATCH_ERROR` | Assembly error, string overflow, or patch verification failure. |
+| `5` | `TIMEOUT_ERROR` | Execution exceeded the timeout deadline. |
+| `6` | `INTERNAL_ERROR` | Subprocess pipe error, crash, or driver fault. |
+
+Every response carries the identifier in its `error.code` field, so an agent can
+react to a failure without parsing the message.
 
 ---
 

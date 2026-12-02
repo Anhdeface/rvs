@@ -56,6 +56,9 @@ function Get-HomeDirectory {
 # -----------------------------------------------------------------------------
 # Paths & constants
 # -----------------------------------------------------------------------------
+# The script may run straight from the network, without a cloned repository.
+# In that case the sources are not present next to the script, so the harness,
+# the skill and the pre-built binary are kept in a dedicated directory instead.
 $ScriptDir    = Split-Path -Parent $MyInvocation.MyCommand.Path
 $ScriptPath   = $MyInvocation.MyCommand.Path
 $RepoDir      = (Resolve-Path $ScriptDir).Path
@@ -71,6 +74,15 @@ $LocalBinDir  = Join-Path (Get-HomeDirectory) '.local\bin'
 $RvsShim      = Join-Path $LocalBinDir 'rvs.cmd'
 $ReleaseRepo  = 'Anhdeface/rvs'
 $UpdateIntervalSec = 86400
+
+# Where the standalone installation lives.
+$InstallRoot  = Join-Path (Get-HomeDirectory) '.local\share\rvs'
+$PayloadDir   = Join-Path $InstallRoot 'payload'
+
+# Whether the script was started next to a full source checkout. The value is
+# captured once, because the standalone mode later repoints the paths above at
+# the downloaded payload.
+$IsSourceCheckout = ((Test-Path $PythonScript) -and (Test-Path $SkillSrc))
 
 # -----------------------------------------------------------------------------
 # Output helpers
@@ -695,6 +707,17 @@ function Build-RvsBinary {
         [switch]$Rebuild
     )
 
+    # A standalone installation has no source checkout, so there is nothing
+    # to compile. The release binary is already in place.
+    if (-not (Test-SourceCheckout)) {
+        if (Test-Path $RvsBin) {
+            Write-Info "Using the release binary: $RvsBin"
+            return $true
+        }
+        Write-Warn "No release binary at $RvsBin. Re-run the installer to fetch it."
+        return $false
+    }
+
     $context = Get-UnreleasedBuildContext
 
     # An explicit rebuild always compiles the current sources locally.
@@ -809,7 +832,10 @@ function Get-McpCommandSpec {
     #>
     param([switch]$Lazy)
 
-    if ($Lazy) {
+    # The lazy mode proxies through this script. It is only available when the
+    # script runs next to a source checkout; a standalone installation has no
+    # copy of the installer in its payload and uses the direct mode instead.
+    if ($Lazy -and (Test-SourceCheckout)) {
         $psExe = (Get-Process -Id $PID).Path
         if (-not $psExe) { $psExe = 'powershell.exe' }
         $args = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $ScriptPath, '-McpProxy')
@@ -1685,6 +1711,182 @@ function Invoke-SetupWizard {
 }
 
 # -----------------------------------------------------------------------------
+# Standalone installation
+# -----------------------------------------------------------------------------
+# The installer can run straight from the network, without a cloned
+# repository. In that case the sources are not present next to the script, so
+# the harness, the skill and the pre-built binary are fetched into a dedicated
+# directory and used from there. Everything else stays identical.
+
+function Test-SourceCheckout {
+    <#
+        True when the script was started next to a full source checkout.
+    #>
+    return $IsSourceCheckout
+}
+
+function Get-LatestReleaseTag {
+    <#
+        Resolves the latest published release tag.
+
+        The releases page redirects to the tag, so no API call and no rate
+        limit is involved.
+    #>
+    try {
+        $resp = Invoke-WebRequest -Uri "https://github.com/$ReleaseRepo/releases/latest" `
+            -MaximumRedirection 0 -ErrorAction SilentlyContinue -UseBasicParsing
+        $location = $resp.Headers.Location
+        if (-not $location) { return '' }
+        $tag = ($location -split '/')[-1]
+        if ($tag -notmatch '^v?[0-9]+(\.[0-9]+)*([a-zA-Z0-9._-]+)?$') { return '' }
+        return $tag
+    } catch {
+        # A redirect is reported as an exception when the redirection is not
+        # followed, so the location is read from the error record instead.
+        $location = $_.Exception.Response.Headers.Location
+        if (-not $location) { return '' }
+        $tag = ($location -split '/')[-1]
+        if ($tag -notmatch '^v?[0-9]+(\.[0-9]+)*([a-zA-Z0-9._-]+)?$') { return '' }
+        return $tag
+    }
+}
+
+function Get-ReleaseFile {
+    <#
+        Downloads a single file of a release into the standalone directory.
+    #>
+    param([string]$Tag, [string]$Name, [string]$Destination)
+    $url = "https://raw.githubusercontent.com/$ReleaseRepo/$Tag/$Name"
+    try {
+        Invoke-WebRequest -Uri $url -OutFile $Destination -UseBasicParsing -TimeoutSec 60 -ErrorAction Stop
+        return $true
+    } catch {
+        return $false
+    }
+}
+
+function Get-ReleaseBinaryName {
+    <#
+        The published asset name for the current platform.
+    #>
+    $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
+    switch ($arch) {
+        'X64'   { return 'rvs-windows-x86_64.exe' }
+        'Arm64' { return 'rvs-windows-arm64.exe' }
+        default { return $null }
+    }
+}
+
+function Install-StandaloneBinary {
+    <#
+        Fetches the pre-built binary of a release into the standalone
+        directory. The release binary is what makes a source checkout
+        unnecessary.
+    #>
+    param([string]$Tag)
+
+    $asset = Get-ReleaseBinaryName
+    if (-not $asset) {
+        Write-Err 'No pre-built Windows binary is published for this architecture.'
+        return $false
+    }
+
+    $url = "https://github.com/$ReleaseRepo/releases/download/$Tag/$asset"
+    $tmp = Join-Path $InstallRoot "$asset.download"
+
+    Write-Info "Downloading pre-built binary ($asset)..."
+    try {
+        Invoke-WebRequest -Uri $url -OutFile $tmp -UseBasicParsing -TimeoutSec 120 -ErrorAction Stop
+    } catch {
+        Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+        Write-Err "Could not download $asset for $Tag."
+        return $false
+    }
+
+    # The release publishes a checksum next to every binary.
+    $shaTmp = "$tmp.sha256"
+    try {
+        Invoke-WebRequest -Uri "$url.sha256" -OutFile $shaTmp -UseBasicParsing -TimeoutSec 30 -ErrorAction Stop
+        $expected = ((Get-Content $shaTmp -Raw).Trim() -split '\s+')[0]
+        $actual = (Get-FileHash -Path $tmp -Algorithm SHA256).Hash.ToLower()
+        if ($expected -and $actual -and $expected.ToLower() -ne $actual) {
+            Write-Err "Checksum mismatch for $asset. Download discarded."
+            Remove-Item $tmp, $shaTmp -Force -ErrorAction SilentlyContinue
+            return $false
+        }
+        Write-Success 'Checksum verified.'
+    } catch {
+        Write-Warn 'No SHA256 published for this asset; skipping checksum verification.'
+    } finally {
+        Remove-Item $shaTmp -Force -ErrorAction SilentlyContinue
+    }
+
+    if (-not (Test-Path $InstallRoot)) { New-Item -ItemType Directory -Force -Path $InstallRoot | Out-Null }
+    Move-Item $tmp $RvsBin -Force
+    Write-Success "Binary downloaded: $RvsBin"
+    return $true
+}
+
+function Ensure-StandaloneMode {
+    <#
+        Switches the script into standalone mode when it does not run next to
+        a source checkout. Returns $true when the standalone layout is ready.
+    #>
+    if (Test-SourceCheckout) { return $true }
+
+    $tag = $env:RVS_RELEASE_TAG
+    if (-not $tag) { $tag = Get-LatestReleaseTag }
+    if (-not $tag) {
+        Write-Err "Could not determine the latest release of $ReleaseRepo."
+        return $false
+    }
+
+    if (-not (Test-Path $PayloadDir)) {
+        New-Item -ItemType Directory -Force -Path $PayloadDir | Out-Null
+    }
+
+    Write-Info "Fetching the release payload ($tag)..."
+    if (-not (Get-ReleaseFile -Tag $tag -Name 'rvs_agent_harness.py' -Destination (Join-Path $PayloadDir 'rvs_agent_harness.py'))) {
+        Write-Err "Could not download rvs_agent_harness.py for $tag."
+        return $false
+    }
+    if (-not (Get-ReleaseFile -Tag $tag -Name 'SKILL.md' -Destination (Join-Path $PayloadDir 'SKILL.md'))) {
+        Write-Err "Could not download SKILL.md for $tag."
+        return $false
+    }
+    # The installer is part of the payload so the lazy MCP proxy can be
+    # started from a location that survives the original script.
+    $payloadInstaller = Join-Path $PayloadDir 'install.ps1'
+    if (Get-ReleaseFile -Tag $tag -Name 'install.ps1' -Destination $payloadInstaller) {
+        # Windows PowerShell 5.1 reads a script without a byte order mark
+        # using the active code page, which would mangle the non-ASCII
+        # characters in the file.
+        $utf8Bom = New-Object System.Text.UTF8Encoding($true)
+        $text = [System.IO.File]::ReadAllText($payloadInstaller)
+        [System.IO.File]::WriteAllText($payloadInstaller, $text, $utf8Bom)
+    } else {
+        Write-Warn 'Could not download install.ps1; the MCP server will run directly.'
+    }
+
+    # Point the rest of the script at the standalone payload.
+    $script:RepoDir      = $PayloadDir
+    $script:PythonScript = Join-Path $PayloadDir 'rvs_agent_harness.py'
+    $script:SkillSrc     = Join-Path $PayloadDir 'SKILL.md'
+    $script:RvsBin       = Join-Path $PayloadDir 'rvs.exe'
+    $script:ManualConfig = Join-Path $PayloadDir 'rvs_mcp_config.json'
+
+    # A binary from a previous run is kept when the release does not publish
+    # one for this platform, so an interrupted installation stays usable.
+    if (Test-Path $RvsBin) {
+        Write-Info "Using the existing release binary: $RvsBin"
+        return $true
+    }
+
+    if (-not (Install-StandaloneBinary -Tag $tag)) { return $false }
+    return $true
+}
+
+# -----------------------------------------------------------------------------
 # Entrypoint
 # -----------------------------------------------------------------------------
 if ($McpProxy) {
@@ -1709,6 +1911,9 @@ if ($Diagnostics) {
 }
 
 if ($Setup) {
+    # A network installation has no source checkout next to the script, so the
+    # release payload is fetched first.
+    if (-not (Ensure-StandaloneMode)) { exit 1 }
     $detected = Get-DetectedAgents
     $agents = @($detected.Keys | Where-Object { $detected[$_] })
     if ($agents.Count -eq 0) { $agents = @('Cursor') }
@@ -1733,6 +1938,10 @@ if ($Uninstall) {
     Uninstall-Rvs
     exit 0
 }
+
+# A network installation has no source checkout next to the script, so the
+# release payload is fetched before anything else.
+if (-not (Ensure-StandaloneMode)) { exit 1 }
 
 Show-Diagnostics | Out-Null
 Invoke-DailyUpdateCheck
