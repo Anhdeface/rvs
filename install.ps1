@@ -94,6 +94,24 @@ function Write-JsonText {
     [System.IO.File]::WriteAllText($Path, $Text, $utf8NoBom)
 }
 
+function Write-ShimText {
+    <#
+        Writes a `.cmd` shim as UTF-8 with a BOM.
+
+        cmd.exe only interprets the shim as UTF-8 when a byte order mark is
+        present. Without the BOM the bytes of a non-ASCII path are decoded
+        using the active code page and the shim ends up pointing at a path
+        that does not exist. The BOM is accepted by cmd.exe and by every
+        program that executes the shim.
+    #>
+    param(
+        [string]$Path,
+        [string]$Text
+    )
+    $utf8Bom = New-Object System.Text.UTF8Encoding($true)
+    [System.IO.File]::WriteAllText($Path, $Text, $utf8Bom)
+}
+
 # -----------------------------------------------------------------------------
 # Helper: locate an executable on PATH (also matches .exe/.cmd/.bat)
 # -----------------------------------------------------------------------------
@@ -727,7 +745,11 @@ function Install-RvsCliShim {
     }
     if (-not (Test-Path $LocalBinDir)) { New-Item -ItemType Directory -Force -Path $LocalBinDir | Out-Null }
     $shim = "@echo off`r`n`"$RvsBin`" %*`r`n"
-    Set-Content -Path $RvsShim -Value $shim -Encoding ASCII
+    # The shim must survive a repository path containing non-ASCII characters.
+    # ASCII encoding replaces them with `?`, which makes the shim point at a
+    # path that does not exist. UTF-8 with a BOM is understood by cmd.exe and
+    # keeps the path intact.
+    Write-ShimText -Path $RvsShim -Text $shim
     Write-Success "CLI shim installed: $RvsShim"
 
     # Make the shim callable from anywhere by adding the directory to the
@@ -814,24 +836,25 @@ function Get-McpCommandSpec {
     }
 }
 
-function ConvertTo-JqJsonArg {
-    <#
-        Escapes a JSON document so it survives the Windows native command line
-        when passed to `jq --argjson`. PowerShell hands the argument through
-        verbatim, so the inner double quotes must be backslash-escaped or jq
-        rejects the value with "invalid JSON text passed to --argjson".
-    #>
-    param([string]$Json)
-    if ($null -eq $Json) { return 'null' }
-    return ($Json -replace '"', '\"')
-}
-
 function Invoke-Jq {
     <#
         Runs jq with the given arguments and returns stdout.
         jq is a hard requirement (same as install.sh) and is used for every
         JSON config merge so both installers behave identically.
         Pass -Json to feed the JSON document through stdin.
+
+        The arguments are handed to jq through an explicit process start
+        info rather than through the PowerShell call operator. The call
+        operator re-escapes the arguments, which corrupts a JSON document
+        passed to `jq --argjson`; the explicit form quotes each argument
+        exactly once.
+
+        jq also writes parse errors to stderr. Under `$ErrorActionPreference =
+        'Stop'` Windows PowerShell 5.1 turns that stderr output into a
+        terminating error, which would abort the whole installer when a
+        config file merely happens to be malformed. The native process is
+        therefore started with stderr redirected, and the failure is
+        reported through the exit code instead.
     #>
     param(
         [Parameter(Mandatory)][string[]]$Arguments,
@@ -842,18 +865,47 @@ function Invoke-Jq {
         Write-Err 'jq is not installed; it is required for JSON configuration.'
         return $null
     }
-    if ($PSBoundParameters.ContainsKey('Json')) {
-        $out = $Json | & $jq @Arguments 2>$null | Out-String
-    } else {
-        $out = & $jq @Arguments 2>$null | Out-String
-    }
-    if ($LASTEXITCODE -ne 0) { return $null }
-    return $out
-}
 
+    $psi = New-ProcessStartInfo -FilePath $jq -Arguments $Arguments
+    if ($PSBoundParameters.ContainsKey('Json')) {
+        $psi.RedirectStandardInput = $true
+    }
+    $proc = [System.Diagnostics.Process]::new()
+    $proc.StartInfo = $psi
+    try {
+        [void]$proc.Start()
+    } catch {
+        return $null
+    }
+
+    if ($PSBoundParameters.ContainsKey('Json')) {
+        $proc.StandardInput.Write($Json)
+        $proc.StandardInput.Close()
+    }
+    $stdout = $proc.StandardOutput.ReadToEnd()
+    $null = $proc.StandardError.ReadToEnd()
+    $proc.WaitForExit()
+    if ($proc.ExitCode -ne 0) { return $null }
+    # `jq empty` succeeds without producing output. Returning that empty
+    # string directly would be indistinguishable from a failure, because
+    # PowerShell collapses an empty string into `$null`.
+    if ([string]::IsNullOrEmpty($stdout)) { return '' }
+    return $stdout
+}
 function Test-JsonValid {
+    <#
+        Reports whether the given file holds a valid JSON document.
+
+        An empty file is treated as invalid: `jq empty` accepts it, but a
+        zero-byte config carries no document and merging into it would
+        silently produce nothing.
+    #>
     param([string]$Path)
     if (-not (Test-Path $Path)) { return $false }
+    $item = Get-Item $Path -ErrorAction SilentlyContinue
+    if (-not $item -or $item.Length -eq 0) { return $false }
+    # `Invoke-Jq` returns $null on failure and an empty string when jq
+    # succeeded without output, which is exactly what `jq empty` does.
     $res = Invoke-Jq @('empty', $Path)
     return ($null -ne $res)
 }
@@ -879,7 +931,7 @@ function Merge-McpConfig {
 
     $updated = Invoke-Jq @(
         '--arg', 'cmd', $Cmd,
-        '--argjson', 'args', (ConvertTo-JqJsonArg $ArgsJson),
+        '--argjson', 'args', $ArgsJson,
         '.mcpServers.rvs = { "command": $cmd, "args": $args }',
         $ConfigPath
     )
@@ -919,7 +971,7 @@ function Merge-OpenCodeConfig {
 
     $updated = Invoke-Jq @(
         '--arg', 'cmd', $Cmd,
-        '--argjson', 'args', (ConvertTo-JqJsonArg $ArgsJson),
+        '--argjson', 'args', $ArgsJson,
         '.mcp.servers.rvs = { "command": $cmd, "args": $args }',
         $ConfigPath
     )
@@ -1134,7 +1186,7 @@ function Export-ManualConfig {
     # Generated with jq, exactly like install.sh does.
     $json = Invoke-Jq @(
         '--arg', 'cmd', $spec.Command,
-        '--argjson', 'args', (ConvertTo-JqJsonArg $spec.ArgsJson),
+        '--argjson', 'args', $spec.ArgsJson,
         '{ "mcpServers": { "rvs": { "command": $cmd, "args": $args } } }',
         '-n'
     )
@@ -1228,7 +1280,11 @@ function Get-RemoteState {
 function Save-PendingUpdate {
     param([string]$Reason)
     if (-not (Test-Path $CacheDir)) { New-Item -ItemType Directory -Force -Path $CacheDir | Out-Null }
-    Set-Content -Path $PendingFile -Value $Reason -Encoding UTF8
+    # UTF-8 without a BOM: Windows PowerShell 5.1's `-Encoding UTF8` adds a
+    # BOM that would be shown as a stray character when the marker is read
+    # back for the notification.
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($PendingFile, $Reason, $utf8NoBom)
 }
 
 function Clear-PendingUpdate {
