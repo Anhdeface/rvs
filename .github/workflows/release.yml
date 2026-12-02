@@ -51,7 +51,10 @@ jobs:
             asset: rvs-macos-arm64
             shell: bash
             cross: 'false'
-          - os: macos-13
+          # The Intel macOS runner label is deprecated, so the x86_64 build
+          # is cross compiled from an Apple Silicon runner instead. The crate
+          # has no native dependencies, so the Rust target alone is enough.
+          - os: macos-latest
             target: x86_64-apple-darwin
             asset: rvs-macos-x86_64
             shell: bash
