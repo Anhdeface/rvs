@@ -60,17 +60,14 @@ function Get-HomeDirectory {
 # In that case the sources are not present next to the script, so the harness,
 # the skill and the pre-built binary are kept in a dedicated directory instead.
 #
-# `$MyInvocation.MyCommand.Path` is empty when the script is piped through
-# `irm | iex`, so the directory is derived from the location of the script
-# only when it exists.
-$ScriptPath = ''
-if ($MyInvocation.MyCommand -and $MyInvocation.MyCommand.Path) {
-    $ScriptPath = $MyInvocation.MyCommand.Path
-}
-if ($ScriptPath) {
-    $ScriptDir = Split-Path -Parent $ScriptPath
-} else {
+# `$PSCommandPath` holds the path of the script file and is empty when the
+# script is piped through `irm | iex`, so the directory falls back to the
+# current location in that case.
+$ScriptPath = $PSCommandPath
+if ([string]::IsNullOrEmpty($ScriptPath)) {
     $ScriptDir = (Get-Location).Path
+} else {
+    $ScriptDir = Split-Path -Parent $ScriptPath
 }
 $RepoDir      = $ScriptDir
 $PythonScript = Join-Path $RepoDir 'rvs_agent_harness.py'
