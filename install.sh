@@ -423,8 +423,55 @@ run_mcp_launcher() {
 # =============================================================================
 # 3. Binary Resolution (Pre-built download or fast Cargo build)
 # =============================================================================
+
+# Commit the current checkout points at.
+repo_head_commit() {
+    git -C "$REPO_DIR" rev-parse HEAD 2>/dev/null || true
+}
+
+# Tag that points exactly at HEAD, or an empty string when HEAD is not a tag.
+repo_exact_tag() {
+    git -C "$REPO_DIR" describe --tags --exact-match 2>/dev/null || true
+}
+
+# Nearest tag with its distance, e.g. "v0.4.4-4-g63df233".
+repo_describe_tag() {
+    git -C "$REPO_DIR" describe --tags --abbrev=0 2>/dev/null || true
+}
+
+# Commit the given tag points at.
+tag_commit() {
+    git -C "$REPO_DIR" rev-list -n 1 "$1" 2>/dev/null || true
+}
+
+# Commit a built binary was produced from, read back from the binary itself.
+binary_build_commit() {
+    local bin="$1"
+    [[ -x "$bin" ]] || return 1
+    local raw
+    raw=$("$bin" build-info 2>/dev/null) || return 1
+    printf '%s' "$raw" | jq -r '.commit // ""' 2>/dev/null || true
+}
+
+# True when both commits are known and identical.
+commits_match() {
+    local a="$1" b="$2"
+    [[ -n "$a" && -n "$b" ]] || return 1
+    [[ "$a" == "$b" ]]
+}
+
+# Releases whose binaries match the current checkout exactly.
+# Only a tag pointing at HEAD qualifies; a tag on an older commit does not,
+# because the sources may have changed without a version bump.
+matching_release_tag() {
+    local head="$1" tag="$2"
+    local tag_commit_value
+    tag_commit_value=$(tag_commit "$tag")
+    commits_match "$head" "$tag_commit_value"
+}
+
 download_prebuilt_binary() {
-    local tag="${1:-latest}"
+    local tag="$1"
     local os_arch=""
 
     case "$(uname -s)-$(uname -m)" in
@@ -477,6 +524,23 @@ download_prebuilt_binary() {
             warn "No SHA256 published for $os_arch; skipping checksum verification."
         fi
 
+        # Provenance check: the binary itself records the commit it was built
+        # from. Verify it against the checkout so a mismatching binary is
+        # never installed.
+        local expected_commit binary_commit_value
+        expected_commit=$(repo_head_commit)
+        binary_commit_value=$(binary_build_commit "$temp_bin")
+        if [[ -n "$expected_commit" && -n "$binary_commit_value" ]]; then
+            if ! commits_match "$expected_commit" "$binary_commit_value"; then
+                error "Downloaded binary was built from ${binary_commit_value:0:7}, not from ${expected_commit:0:7}."
+                rm -f "$temp_bin"
+                return 1
+            fi
+            info "Provenance verified."
+        else
+            warn "Binary does not report its build commit; skipping provenance verification."
+        fi
+
         mv -f "$temp_bin" "$RVS_BIN"
         chmod 755 "$RVS_BIN"
         success "Binary downloaded: $RVS_BIN"
@@ -487,26 +551,141 @@ download_prebuilt_binary() {
     return 1
 }
 
-build_rvs_binary() {
-    # 1. Try downloading pre-compiled release binary first (fast, 0 CPU overhead)
-    local current_tag
-    current_tag=$(git describe --tags --exact-match 2>/dev/null || echo "latest")
-    if download_prebuilt_binary "$current_tag"; then
+# Resolves the release tag whose binary matches the current checkout.
+# A tag only qualifies when it points at exactly the same commit as HEAD.
+resolve_matching_tag() {
+    local head="$1"
+    local exact_tag="$2"
+
+    if [[ -n "$exact_tag" ]] && matching_release_tag "$head" "$exact_tag"; then
+        printf '%s' "$exact_tag"
         return 0
     fi
+    return 1
+}
 
-    # 2. Fallback to Cargo (scoped to --bin rvs, skipping test/dev dependencies)
+# Reports whether the checkout differs from the nearest release tag.
+checkout_is_ahead_of_release() {
+    local head="$1" nearest="$2"
+    local nearest_commit
+    nearest_commit=$(tag_commit "$nearest")
+    commits_match "$head" "$nearest_commit" && return 1
+    return 0
+}
+
+# Describes how the current checkout relates to the nearest release tag.
+# Sets: UNRELEASED_AHEAD, UNRELEASED_NEAREST, UNRELEASED_HEAD.
+unreleased_build_context() {
+    UNRELEASED_HEAD=$(repo_head_commit)
+    UNRELEASED_NEAREST=$(repo_describe_tag)
+    UNRELEASED_AHEAD=true
+
+    if [[ -n "$UNRELEASED_NEAREST" ]]; then
+        if ! checkout_is_ahead_of_release "$UNRELEASED_HEAD" "$UNRELEASED_NEAREST"; then
+            UNRELEASED_AHEAD=false
+        fi
+    fi
+}
+
+# Warns that the sources are not part of a published release and asks the
+# user to accept the risk before a local build is performed.
+# The wording is intentionally explicit: building unreleased code can fail,
+# conflict or behave unexpectedly, and the author does not take responsibility.
+confirm_unreleased_build() {
+    local interactive="${1:-true}"
+
+    if [[ "${UNRELEASED_AHEAD:-true}" == false ]]; then
+        # The sources are a published release, the user only asked for a
+        # local build instead of the published binary.
+        warn "This checkout is exactly at release ${UNRELEASED_NEAREST:-unknown}."
+        warn "A local build is still compiled from source and may behave differently."
+        echo ""
+    else
+        if [[ -n "${UNRELEASED_NEAREST:-}" ]]; then
+            warn "This checkout is ahead of release $UNRELEASED_NEAREST."
+        else
+            warn "This checkout does not match any published release."
+        fi
+        warn "The sources may be unstable and a local build can fail or conflict."
+        warn "The author does not take responsibility for building unreleased code."
+        echo ""
+    fi
+
+    if [[ "$interactive" != true ]]; then
+        return 1
+    fi
+
+    local accept=""
+    printf 'Type "yes, i accept" to build from these unreleased sources: '
+    if ! read -r accept; then
+        echo ""
+        info "Canceled."
+        return 1
+    fi
+    if [[ "$accept" != "yes, i accept" ]]; then
+        info "Confirmation not given. Skipping the local build."
+        return 1
+    fi
+    echo ""
+    return 0
+}
+
+# Builds the binary locally from the current sources.
+build_rvs_binary_local() {
     if ! command -v cargo &>/dev/null; then
         warn "Pre-built binary unavailable and Cargo is not installed. Skipping build."
-        return 0
+        return 1
     fi
 
-    log "Building rvs with cargo..."
+    log "Building rvs with cargo from the current sources..."
     if (cd "$REPO_DIR" && cargo build --release --bin rvs); then
         success "Binary ready: $RVS_BIN"
-    else
-        warn "Cargo build failed. Continuing with harness/existing binary."
+        return 0
     fi
+    warn "Cargo build failed. Continuing with harness/existing binary."
+    return 1
+}
+
+build_rvs_binary() {
+    local interactive="${1:-true}"
+    local mode="${2:-auto}"
+    local head exact_tag
+
+    unreleased_build_context
+    head="$UNRELEASED_HEAD"
+    exact_tag=$(repo_exact_tag)
+
+    # An explicit rebuild always compiles the current sources locally.
+    if [[ "$mode" == "local" ]]; then
+        confirm_unreleased_build "$interactive" || return 1
+        build_rvs_binary_local
+        return $?
+    fi
+
+    # 1. The checkout sits exactly on a release tag: the published binary is
+    #    guaranteed to match the sources, so use it.
+    local matching_tag=""
+    matching_tag=$(resolve_matching_tag "$head" "$exact_tag")
+    if [[ -n "$matching_tag" ]]; then
+        info "Checkout matches release $matching_tag exactly."
+        if download_prebuilt_binary "$matching_tag"; then
+            return 0
+        fi
+        warn "Pre-built binary for $matching_tag could not be downloaded."
+    fi
+
+    # 2. The checkout is ahead of the nearest release tag. The published
+    #    binary would not correspond to these sources, so a local build is
+    #    required. This always carries a risk of conflicts or breakage, which
+    #    the user has to accept explicitly.
+    if [[ "$UNRELEASED_AHEAD" == true ]]; then
+        confirm_unreleased_build "$interactive" || return 1
+        build_rvs_binary_local
+        return $?
+    fi
+
+    # 3. No release relationship could be established: build locally.
+    build_rvs_binary_local
 }
 
 setup_terminal_shortcut() {
@@ -618,7 +797,7 @@ manage_rvs_cli_menu() {
 
         case "$cli_choice" in
             1)
-                build_rvs_binary
+                build_rvs_binary true local
                 setup_terminal_shortcut
                 echo ""
                 prompt_input "Press Enter to return..." "" unused

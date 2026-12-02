@@ -53,6 +53,7 @@ fn main() -> ExitCode {
     };
 
     let target_str = match &cli.command {
+        Commands::BuildInfo => String::new(),
         Commands::Dynamic(DynamicCommands::Debug(dbg_cmd)) => match dbg_cmd {
             DebugCommands::Spawn { file, .. } => file
                 .as_ref()
@@ -102,6 +103,7 @@ fn main() -> ExitCode {
 
     let command_name = match &cli.command {
         Commands::Info => "info",
+        Commands::BuildInfo => "build-info",
         Commands::Analyze(AnalyzeCommands::Functions { .. }) => "analyze functions",
         Commands::Analyze(AnalyzeCommands::Blocks { .. }) => "analyze blocks",
         Commands::Analyze(AnalyzeCommands::Graph { .. }) => "analyze graph",
@@ -183,6 +185,11 @@ fn main() -> ExitCode {
 }
 
 fn execute_cli(cli: &Cli, command_name: &str, target_str: &str) -> Result<String, AppError> {
+    // Build provenance is independent of any target file.
+    if let Commands::BuildInfo = &cli.command {
+        let info = rvs::build_info::BuildInfo::current();
+        return serde_json::to_string(&info).map_err(Into::into);
+    }
     if let Commands::Dynamic(DynamicCommands::Debug(dbg_cmd)) = &cli.command {
         return debug::handle_debug_command(cli, dbg_cmd);
     }
@@ -946,6 +953,12 @@ fn execute_cli(cli: &Cli, command_name: &str, target_str: &str) -> Result<String
                     }
                 }
             }
+        }
+
+        Commands::BuildInfo => {
+            // Handled before the target file is required.
+            let info = rvs::build_info::BuildInfo::current();
+            serde_json::to_string(&info).map_err(Into::into)
         }
 
         Commands::Dynamic(DynamicCommands::Debug(dbg_cmd)) => {

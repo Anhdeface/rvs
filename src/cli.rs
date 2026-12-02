@@ -70,6 +70,10 @@ pub enum Commands {
     #[command(alias = "i")]
     Info,
 
+    /// Print the build provenance of this binary (version and source commit)
+    #[command(name = "build-info", alias = "buildinfo")]
+    BuildInfo,
+
     /// Analyze binary structures, functions, blocks, and graphs
     #[command(subcommand, alias = "a")]
     Analyze(AnalyzeCommands),

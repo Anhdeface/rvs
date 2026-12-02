@@ -88,6 +88,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # Record the exact commit so the installers can verify that a
+          # downloaded binary matches the local checkout.
+          export RVS_BUILD_COMMIT="$(git rev-parse HEAD)"
+          echo "Building commit $RVS_BUILD_COMMIT"
           if [ "${{ matrix.cross }}" = "true" ]; then
             cross build --release --target ${{ matrix.target }} --bin rvs
           else
@@ -106,6 +110,16 @@ jobs:
           chmod 755 "$stage/${{ matrix.asset }}"
           echo "Staged $stage/${{ matrix.asset }}"
 
+      # The commit the binary was built from. The installers compare it with
+      # `git rev-parse HEAD` of the local checkout before installing.
+      - name: Record source commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/dist"
+          git rev-parse HEAD > "$stage/${{ matrix.asset }}.commit"
+          cat "$stage/${{ matrix.asset }}.commit"
+
       - name: Generate checksum
         shell: pwsh
         run: |
@@ -123,4 +137,5 @@ jobs:
           files: |
             ${{ runner.temp }}/dist/${{ matrix.asset }}
             ${{ runner.temp }}/dist/${{ matrix.asset }}.sha256
+            ${{ runner.temp }}/dist/${{ matrix.asset }}.commit
           fail_on_unmatched_files: true

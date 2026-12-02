@@ -1,6 +1,7 @@
 pub mod error;
 pub mod response;
 pub mod cli;
+pub mod build_info;
 pub mod r2;
 pub mod analysis;
 pub mod patch;

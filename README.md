@@ -38,17 +38,23 @@ are optional and unlock the corresponding features. Run `./install.sh --diagnost
 
 The installer **never downloads third-party tools**; missing optional ones are only
 reported with manual setup instructions. The only download it performs is the project's
-own pre-built `rvs` binary from its GitHub release (SHA256-verified), falling back to a
-local `cargo build` when the release asset is unavailable.
+own pre-built `rvs` binary from its GitHub release (SHA256-verified).
 
 Pre-built binaries are published for Linux (x86_64, aarch64), macOS (arm64, x86_64)
 and Windows (x86_64, arm64) with every release.
 
-#### Keeping the skill in sync with `git pull`
+#### Binary provenance
 
-The attached `SKILL.md` is a live link, not a copy, so it always reflects the current
-repository content after a `git pull`. On Windows the installer first tries a file
-symlink and falls back to an NTFS junction (no elevation required).
+The binary records the exact commit it was built from (`rvs build-info`). The installers
+compare that commit with `git rev-parse HEAD` of your checkout, so a downloaded binary
+is only used when it provably matches your sources. Version numbers are deliberately
+not used for this: the project may change without a version bump, so two different
+commits can carry the same version.
+
+- Checkout sits exactly on a release tag → the published binary is used.
+- Checkout is ahead of the nearest release tag → a local build is required, and the
+  installer warns that the sources are unreleased before asking you to type
+  `yes, i accept`. Nothing is built without that confirmation.
 
 Rebuilding the binary is always an explicit action — use the installer's
 `Manage rvs CLI` menu, or re-run the installer after a `git pull`. The installer never
@@ -70,6 +76,12 @@ setx APKTOOL_JAR "<tools>\apktool\apktool.jar"
 ```
 
 Alternatively drop the JAR next to the engine: `<repo>\apktool.jar`.
+
+#### Keeping the skill in sync with `git pull`
+
+The attached `SKILL.md` is a live link, not a copy, so it always reflects the current
+repository content after a `git pull`. On Windows the installer first tries a file
+symlink and falls back to an NTFS junction (no elevation required).
 
 #### Platform notes
 

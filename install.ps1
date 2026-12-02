@@ -405,15 +405,108 @@ function Get-ReleaseBinaryName {
     return 'rvs-windows-x86_64.exe'
 }
 
+function Get-RepoHeadCommit {
+    <#
+        Commit the current checkout points at.
+    #>
+    Push-Location $RepoDir
+    try {
+        $out = (& git rev-parse HEAD 2>$null)
+        if ($out) { return ($out | Select-Object -First 1).Trim() }
+    } catch {
+        # not a git repository
+    } finally {
+        Pop-Location
+    }
+    return ''
+}
+
+function Get-RepoExactTag {
+    <#
+        Tag pointing exactly at HEAD, or an empty string when HEAD is not a tag.
+    #>
+    Push-Location $RepoDir
+    try {
+        $out = (& git describe --tags --exact-match 2>$null)
+        if ($out) { return ($out | Select-Object -First 1).Trim() }
+    } catch {
+        # HEAD is not tagged
+    } finally {
+        Pop-Location
+    }
+    return ''
+}
+
+function Get-RepoNearestTag {
+    <#
+        Nearest reachable tag, used to report how far the checkout drifted.
+    #>
+    Push-Location $RepoDir
+    try {
+        $out = (& git describe --tags --abbrev=0 2>$null)
+        if ($out) { return ($out | Select-Object -First 1).Trim() }
+    } catch {
+        # no tags reachable
+    } finally {
+        Pop-Location
+    }
+    return ''
+}
+
+function Get-TagCommit {
+    param([string]$Tag)
+    if (-not $Tag) { return '' }
+    Push-Location $RepoDir
+    try {
+        $out = (& git rev-list -n 1 $Tag 2>$null)
+        if ($out) { return ($out | Select-Object -First 1).Trim() }
+    } catch {
+        # unknown tag
+    } finally {
+        Pop-Location
+    }
+    return ''
+}
+
+function Get-BinaryBuildCommit {
+    <#
+        Commit a built binary was produced from, read back from the binary
+        itself through `rvs build-info`.
+    #>
+    param([string]$Path)
+    if (-not (Test-Path $Path)) { return '' }
+    try {
+        $raw = (& $Path build-info 2>$null | Out-String).Trim()
+        if (-not $raw) { return '' }
+        $parsed = $raw | ConvertFrom-Json
+        if ($parsed.commit) { return "$($parsed.commit)".Trim() }
+    } catch {
+        # the binary does not expose build provenance
+    }
+    return ''
+}
+
+function Test-CommitsMatch {
+    param([string]$A, [string]$B)
+    if (-not $A -or -not $B) { return $false }
+    return ($A -eq $B)
+}
+
 function Install-PrebuiltBinary {
     <#
         Downloads the published Windows binary from the project's own GitHub
         release and verifies its SHA256 checksum before installing it.
         Third-party tools are never downloaded. Returns $true on success.
     #>
+    param([string]$Tag = 'latest')
+
     $asset = Get-ReleaseBinaryName
     if (-not $asset) { return $false }
-    $baseUrl = "https://github.com/$ReleaseRepo/releases/latest/download"
+    if ($Tag -eq 'latest') {
+        $baseUrl = "https://github.com/$ReleaseRepo/releases/latest/download"
+    } else {
+        $baseUrl = "https://github.com/$ReleaseRepo/releases/download/$Tag"
+    }
     $url = "$baseUrl/$asset"
     $tmp = Join-Path $env:TEMP "$asset.download"
     $shaTmp = "$tmp.sha256"
@@ -446,6 +539,24 @@ function Install-PrebuiltBinary {
         Remove-Item $shaTmp -Force -ErrorAction SilentlyContinue
     }
 
+    # Provenance check: the binary itself records the commit it was built
+    # from. Verify it against the checkout so a mismatching binary is never
+    # installed.
+    $expectedCommit = Get-RepoHeadCommit
+    $binaryCommit = Get-BinaryBuildCommit -Path $tmp
+    if ($expectedCommit -and $binaryCommit) {
+        if (-not (Test-CommitsMatch $expectedCommit $binaryCommit)) {
+            $shortExpected = $expectedCommit.Substring(0, 7)
+            $shortBinary = $binaryCommit.Substring(0, 7)
+            Write-Err "Downloaded binary was built from $shortBinary, not from $shortExpected."
+            Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+            return $false
+        }
+        Write-Success 'Provenance verified.'
+    } else {
+        Write-Warn 'Binary does not report its build commit; skipping provenance verification.'
+    }
+
     $releaseDir = Join-Path $RepoDir 'target\release'
     if (-not (Test-Path $releaseDir)) { New-Item -ItemType Directory -Force -Path $releaseDir | Out-Null }
     Move-Item $tmp $RvsBin -Force
@@ -453,19 +564,86 @@ function Install-PrebuiltBinary {
     return $true
 }
 
-function Build-RvsBinary {
-    if ((Test-Path $RvsBin) -and -not $Force) {
-        Write-Info "Using existing binary: $RvsBin"
-        return $true
+function Get-UnreleasedBuildContext {
+    <#
+        Describes how the current checkout relates to the nearest release tag.
+
+        Returns a hashtable with:
+          Ahead     - $true when HEAD is not the tagged commit
+          Nearest   - the nearest reachable tag, or an empty string
+          Head      - the commit HEAD points at
+        An empty Nearest means no release could be established at all, which
+        also counts as unreleased.
+    #>
+    $head = Get-RepoHeadCommit
+    $nearest = Get-RepoNearestTag
+    $ahead = $true
+
+    if ($nearest) {
+        $nearestCommit = Get-TagCommit $nearest
+        if (Test-CommitsMatch $head $nearestCommit) { $ahead = $false }
     }
-    # 1) Try the published pre-built binary first (fast, no CPU overhead).
-    if (Install-PrebuiltBinary) { return $true }
-    # 2) Fall back to a local Cargo build.
+
+    return @{
+        Ahead   = $ahead
+        Nearest = $nearest
+        Head    = $head
+    }
+}
+
+function Confirm-UnreleasedBuild {
+    <#
+        Warns that the sources are not part of a published release and asks
+        the user to accept the risk before a local build is performed.
+
+        The wording is intentionally explicit: building unreleased code can
+        fail, conflict or behave unexpectedly, and the author does not take
+        responsibility for it.
+
+        Returns $true when the build may proceed.
+    #>
+    param(
+        [bool]$Interactive = $true,
+        $Context
+    )
+
+    if (-not $Context.Ahead) {
+        # The sources are a published release, the user only asked for a
+        # local build instead of the published binary.
+        Write-Warn "This checkout is exactly at release $($Context.Nearest)."
+        Write-Warn 'A local build is still compiled from source and may behave differently.'
+        Write-Host ''
+    } else {
+        if ($Context.Nearest) {
+            Write-Warn "This checkout is ahead of release $($Context.Nearest)."
+        } else {
+            Write-Warn 'This checkout does not match any published release.'
+        }
+        Write-Warn 'The sources may be unstable and a local build can fail or conflict.'
+        Write-Warn 'The author does not take responsibility for building unreleased code.'
+        Write-Host ''
+    }
+
+    if (-not $Interactive) { return $false }
+
+    $accept = Read-Host 'Type "yes, i accept" to build from these unreleased sources'
+    if ($accept -cne 'yes, i accept') {
+        Write-Info 'Confirmation not given. Skipping the local build.'
+        return $false
+    }
+    Write-Host ''
+    return $true
+}
+
+function Build-RvsBinaryLocal {
+    <#
+        Builds the binary from the current sources with Cargo.
+    #>
     if (-not (Get-CommandPath 'cargo')) {
         Write-Warn 'Pre-built binary unavailable and Cargo is not installed. Skipping build.'
         return $false
     }
-    Write-Info 'Building rvs with cargo...'
+    Write-Info 'Building rvs with cargo from the current sources...'
     Push-Location $RepoDir
     try {
         & cargo build --release --bin rvs
@@ -478,6 +656,68 @@ function Build-RvsBinary {
     } finally {
         Pop-Location
     }
+}
+
+function Build-RvsBinary {
+    <#
+        Resolves the rvs binary for the current checkout.
+
+        A published binary is only used when it provably corresponds to the
+        local sources, which is decided by comparing commit hashes rather than
+        version numbers: the author may change the project without bumping the
+        version, so two commits can carry the same version string.
+
+        When the checkout sits ahead of the nearest release tag, a local build
+        is the only way to obtain a matching binary. That build runs against
+        unreleased sources, so it is only performed after the user explicitly
+        accepts the risk.
+    #>
+    param(
+        [bool]$Interactive = $true,
+        [switch]$Rebuild
+    )
+
+    $context = Get-UnreleasedBuildContext
+
+    # An explicit rebuild always compiles the current sources locally.
+    if ($Rebuild) {
+        if (-not (Confirm-UnreleasedBuild -Interactive $Interactive -Context $context)) {
+            return $false
+        }
+        return (Build-RvsBinaryLocal)
+    }
+
+    if ((Test-Path $RvsBin) -and -not $Force) {
+        Write-Info "Using existing binary: $RvsBin"
+        return $true
+    }
+
+    $head = $context.Head
+    $exactTag = Get-RepoExactTag
+
+    # 1. The checkout sits exactly on a release tag: the published binary is
+    #    guaranteed to match the sources.
+    if ($head -and $exactTag) {
+        $tagCommit = Get-TagCommit $exactTag
+        if (Test-CommitsMatch $head $tagCommit) {
+            Write-Info "Checkout matches release $exactTag exactly."
+            if (Install-PrebuiltBinary -Tag $exactTag) { return $true }
+            Write-Warn "Pre-built binary for $exactTag could not be downloaded."
+        }
+    }
+
+    # 2. The checkout is ahead of the nearest release tag. The published
+    #    binary would not correspond to these sources, so a local build is
+    #    required, and that carries a risk of breakage or conflicts.
+    if ($context.Ahead) {
+        if (-not (Confirm-UnreleasedBuild -Interactive $Interactive -Context $context)) {
+            return $false
+        }
+        return (Build-RvsBinaryLocal)
+    }
+
+    # 3. No release relationship could be established: build locally.
+    return (Build-RvsBinaryLocal)
 }
 
 function Install-RvsCliShim {
@@ -1266,7 +1506,8 @@ function Show-RvsCliMenu {
         $choice = Read-Host 'Select [0-3]'
         switch ($choice) {
             '1' {
-                Build-RvsBinary -Force:$Force | Out-Null
+                # An explicit rebuild always compiles the current sources.
+                Build-RvsBinary -Force:$Force -Rebuild | Out-Null
                 Install-RvsCliShim | Out-Null
             }
             '2' {
@@ -1415,10 +1656,14 @@ if ($Setup) {
     $detected = Get-DetectedAgents
     $agents = @($detected.Keys | Where-Object { $detected[$_] })
     if ($agents.Count -eq 0) { $agents = @('Cursor') }
-    if (Build-RvsBinary) {
+    # Non-interactive: a local build from unreleased sources is only allowed
+    # when the user opted in explicitly.
+    if (Build-RvsBinary -Interactive $false) {
         Install-RvsCliShim | Out-Null
         Configure-Agents -Agents $agents | Out-Null
         Write-Success 'Setup complete.'
+    } else {
+        Write-Warn 'Setup skipped: no matching binary and no confirmed local build.'
     }
     exit 0
 }
