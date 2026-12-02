@@ -38,12 +38,11 @@ are optional and unlock the corresponding features. Run `./install.sh --diagnost
 
 The installer **never downloads third-party tools**; missing optional ones are only
 reported with manual setup instructions. The only download it performs is the project's
-own pre-built `rvs` binary from its GitHub release (SHA256-verified).
+own pre-built `rvs` binary from its GitHub release (SHA256-verified). Pre-built binaries
+are published for Linux (x86_64, aarch64), macOS (arm64, x86_64) and Windows (x86_64,
+arm64) with every release.
 
-Pre-built binaries are published for Linux (x86_64, aarch64), macOS (arm64, x86_64)
-and Windows (x86_64, arm64) with every release.
-
-#### Binary provenance
+### Binary provenance
 
 The binary records the exact commit it was built from (`rvs build-info`). The installers
 compare that commit with `git rev-parse HEAD` of your checkout, so a downloaded binary
@@ -62,9 +61,14 @@ rebuilds in the background and never leaves background processes running on your
 machine.
 
 The CLI shim lives at `~/.local/bin/rvs` (`rvs.cmd` on Windows); the installer adds that
-directory to your user `PATH` so `rvs` works from anywhere.
+directory to your user `PATH` so `rvs` works from anywhere. On Windows, open a new
+terminal after the installer so the updated `PATH` is picked up.
 
-#### Optional: Apktool
+The attached `SKILL.md` is a live link, not a copy, so it always reflects the current
+repository content after a `git pull`. On Windows the installer first tries a file
+symlink and falls back to an NTFS junction (no elevation required).
+
+### Optional: Apktool
 
 `rvs apk unpack` falls back to the pure-Rust engine without Apktool, but the Apktool
 path yields richer smali and resource output. Install it manually from
@@ -77,13 +81,7 @@ setx APKTOOL_JAR "<tools>\apktool\apktool.jar"
 
 Alternatively drop the JAR next to the engine: `<repo>\apktool.jar`.
 
-#### Keeping the skill in sync with `git pull`
-
-The attached `SKILL.md` is a live link, not a copy, so it always reflects the current
-repository content after a `git pull`. On Windows the installer first tries a file
-symlink and falls back to an NTFS junction (no elevation required).
-
-#### Platform notes
+### Platform notes
 
 - The binary is `rvs.exe` on Windows; all commands behave identically.
 - `apktool` may be a `.jar`; `rvs` locates it via `PATH`, `JAVA_HOME`, `APKTOOL_JAR`,
@@ -141,83 +139,82 @@ OpenCode uses the nested form instead:
 
 All tools are reachable over MCP JSON-RPC 2.0 stdio and through the `rvs` CLI.
 
-### 1. Reconnaissance & Static Metadata (4 tools)
-| Tool Name | Parameters | Description | CLI Equivalent |
-|:---|:---|:---|:---|
-| `rvs_info` | `file, compact` | Extract binary format, architecture, bitness, and security mitigations (PIE, Canary, NX, RELRO). | `rvs -f <file> info` |
-| `rvs_strings` | `file, min_len, filter, limit, compact` | Extract printable strings with byte offsets. | `rvs -f <file> strings` |
-| `rvs_symbols` | `file, filter, limit, compact` | Resolve imported, exported, and internal symbols. | `rvs -f <file> symbols` |
-| `rvs_agent_triage` | `file, compact` | Profile binary and rank functions by cyclomatic complexity. | `rvs -f <file> agent triage` |
+### Reconnaissance & Static Analysis
+| Tool | Purpose |
+|:---|:---|
+| `rvs_info` | Binary format, architecture, bitness, security mitigations (PIE, Canary, NX, RELRO). |
+| `rvs_strings` | Printable strings with byte offsets. |
+| `rvs_symbols` | Imported, exported, and internal symbols. |
+| `rvs_functions` | Function offsets, sizes, and cyclomatic complexity. |
+| `rvs_disasm` | Disassemble function blocks or address ranges. |
+| `rvs_decompile` | Decompile a target function into annotated pseudo-C. |
+| `rvs_flow` | Decision gates, branch conditions, and jump targets. |
+| `rvs_xrefs` | Cross-references to/from symbols, addresses, or strings. |
 
-### 2. Static Flow & Decompilation (5 tools)
-| Tool Name | Parameters | Description | CLI Equivalent |
-|:---|:---|:---|:---|
-| `rvs_functions` | `file, filter, limit, compact` | Enumerate function offsets, sizes, and complexity. | `rvs -f <file> analyze functions` |
-| `rvs_disasm` | `file, target, max_instructions, compact` | Disassemble function blocks or address ranges. | `rvs -f <file> analyze blocks <target>` |
-| `rvs_decompile` | `file, function, compact` | Decompile target function into annotated pseudo-C. | `rvs -f <file> agent decompile <func>` |
-| `rvs_flow` | `file, function, compact` | Analyze decision gates, branch conditions, and jump targets. | `rvs -f <file> agent flow <func>` |
-| `rvs_xrefs` | `file, target, direction, compact` | Trace cross-references to/from symbols, addresses, or strings. | `rvs -f <file> agent xrefs <target>` |
+### Dynamic Analysis & ESIL Emulation
+| Tool | Purpose |
+|:---|:---|
+| `rvs_dynamic_emulate` | User-space ESIL VM emulation: registers, stop reasons, memory buffers. |
+| `rvs_dynamic_trace` | Instruction execution trace emitting modified register diffs. |
+| `rvs_dynamic_step` | Single-step N instructions, advancing the program counter. |
 
-### 3. Dynamic Analysis & ESIL Emulation (3 tools)
-| Tool Name | Parameters | Description | CLI Equivalent |
-|:---|:---|:---|:---|
-| `rvs_dynamic_emulate` | `file, target, steps, until, reg_set, read_mem, mem_len, compact` | User-space VM emulation capturing registers, stop reasons, and memory buffers. | `rvs -f <file> dynamic emulate <target>` |
-| `rvs_dynamic_trace` | `file, target, steps, reg_set, compact` | Instruction execution trace emitting modified register diffs. | `rvs -f <file> dynamic trace <target>` |
-| `rvs_dynamic_step` | `file, target, count, reg_set, compact` | Single-step N instructions advancing the program counter. | `rvs -f <file> dynamic step <target>` |
+### Agent Workflows & Patching
+| Tool | Purpose |
+|:---|:---|
+| `rvs_agent_triage` | Profile a binary and rank functions by complexity. |
+| `rvs_agent_patch_plan` | Execute a multi-step patch plan with dry-run verification. |
+| `rvs_triage_crash` | Autonomous crash triage: fault address and registers. |
+| `rvs_bypass_decision_gate` | Analyze a gate and synthesize a bypass patch. |
+| `rvs_dump_decrypted_buffer` | Dump a decrypted memory buffer at a runtime breakpoint. |
+| `rvs_detect_anti_debug` | Detect ptrace anti-debugging and anti-analysis gates. |
+| `rvs_patch_instruction` | Patch an assembly instruction or write a NOP sled, with backup. |
+| `rvs_patch_string` | Overwrite a string literal with overflow protection. |
+| `rvs_patch_bytes` | Write raw hex bytes at a specified binary offset. |
 
-### 4. Native Interactive Debugging (ptrace, Linux-only) (9 tools)
-| Tool Name | Parameters | Description | CLI Equivalent |
-|:---|:---|:---|:---|
-| `rvs_debug_spawn` | `file, args, stdin, no_aslr, compact` | Spawn executable under managed debugger session. | `rvs dynamic debug spawn <file>` |
-| `rvs_debug_attach` | `file, pid, compact` | Attach debugger to running process by PID. | `rvs dynamic debug attach <pid>` |
-| `rvs_debug_continue` | `file, session, until, compact` | Continue execution until breakpoint or termination. | `rvs dynamic debug continue <session>` |
-| `rvs_debug_step` | `file, session, step_type, count, compact` | Single-step N native instructions under debugger. | `rvs dynamic debug step <session>` |
-| `rvs_debug_breakpoint` | `file, session, action, addr, hw, compact` | Set, list, or clear software/hardware breakpoints. | `rvs dynamic debug bp <session> <action>` |
-| `rvs_debug_registers` | `file, session, reg_set, diff, compact` | Read or mutate architectural CPU registers. | `rvs dynamic debug registers <session>` |
-| `rvs_debug_memory` | `file, session, action, addr, len, data, compact` | Read or write raw memory bytes in live process space. | `rvs dynamic debug memory <session> <addr>` |
-| `rvs_debug_kill` | `file, session, compact` | Terminate debuggee process and release resources. | `rvs dynamic debug kill <session>` |
-| `rvs_debug_sessions` | `compact` | List active debugger sessions. | `rvs dynamic debug list-sessions` |
+### Native Debugging (ptrace, Linux-only)
+| Tool | Purpose |
+|:---|:---|
+| `rvs_debug_spawn` | Spawn an executable under a managed debugger session. |
+| `rvs_debug_attach` | Attach the debugger to a running process by PID. |
+| `rvs_debug_continue` | Continue execution until breakpoint or termination. |
+| `rvs_debug_step` | Single-step N native instructions under the debugger. |
+| `rvs_debug_breakpoint` | Set, list, or clear software/hardware breakpoints. |
+| `rvs_debug_registers` | Read or mutate architectural CPU registers. |
+| `rvs_debug_memory` | Read or write raw memory bytes in the live process space. |
+| `rvs_debug_kill` | Terminate the debuggee process and release resources. |
+| `rvs_debug_sessions` | List active debugger sessions. |
 
-### 5. Live Runtime Instrumentation (r2frida) (15 tools)
-| Tool Name | Parameters | Description | CLI Equivalent |
-|:---|:---|:---|:---|
-| `rvs_frida_env_check` | `compact` | Verify r2frida installation and host capabilities. | `rvs frida env-check` |
-| `rvs_frida_attach` | `target, package, device, timeout, compact` | Attach Frida to process by PID, name, or URI. | `rvs frida attach <target>` |
-| `rvs_frida_spawn` | `path, package, args, device, timeout, compact` | Spawn executable under dynamic Frida instrumentation. | `rvs frida spawn <path>` |
-| `rvs_frida_modules` | `target, filter, limit, offset, compact` | Enumerate loaded shared libraries and memory bases. | `rvs frida modules -t <target>` |
-| `rvs_frida_symbols` | `target, module, filter, limit, offset, compact` | Enumerate exported symbols in target process/module. | `rvs frida symbols -t <target>` |
-| `rvs_frida_classes` | `target, filter, limit, offset, compact` | Enumerate Objective-C, Swift, or Java classes in memory. | `rvs frida classes -t <target>` |
-| `rvs_frida_hook` | `target, addr, format, compact` | Hook function entry/exit to log parameters and return. | `rvs frida hook -t <target> -A <addr>` |
-| `rvs_frida_trace_regs` | `target, addr, regs, compact` | Trace CPU register values at function entry/exit. | `rvs frida trace-regs -t <target> -A <addr> -r <regs>` |
-| `rvs_frida_hook_return` | `target, addr, retval, compact` | Dynamically intercept and force function return values. | `rvs frida hook-return -t <target> -A <addr> --retval <val>` |
-| `rvs_frida_hooks_list` | `target, compact` | List all active dynamic hooks. | `rvs frida hooks-list -t <target>` |
-| `rvs_frida_hook_remove` | `target, id, compact` | Remove active dynamic hook by ID. | `rvs frida hook-remove -t <target> --id <id>` |
-| `rvs_frida_script` | `target, code, script_file, timeout, compact` | Inject and evaluate custom JavaScript snippet or file. | `rvs frida script -t <target> --code <code>` |
-| `rvs_frida_rpc` | `target, method, args, timeout, compact` | Invoke exported Frida RPC method (`rpc.exports`). | `rvs frida rpc -t <target> -m <method>` |
-| `rvs_frida_mem_read` | `target, addr, len, compact` | Read raw bytes from live process memory. | `rvs frida mem-read -t <target> -A <addr>` |
-| `rvs_frida_mem_write` | `target, addr, data, protect, compact` | Live patch memory bytes in running process. | `rvs frida mem-write -t <target> -A <addr> -d <data>` |
+### Live Runtime Instrumentation (r2frida)
+| Tool | Purpose |
+|:---|:---|
+| `rvs_frida_env_check` | Verify r2frida installation and host capabilities. |
+| `rvs_frida_attach` | Attach Frida to a process by PID, name, or URI. |
+| `rvs_frida_spawn` | Spawn an executable under dynamic Frida instrumentation. |
+| `rvs_frida_modules` | Enumerate loaded shared libraries and memory bases. |
+| `rvs_frida_symbols` | Enumerate exported symbols in the target process/module. |
+| `rvs_frida_classes` | Enumerate Objective-C, Swift, or Java classes in memory. |
+| `rvs_frida_hook` | Hook function entry/exit to log parameters and return. |
+| `rvs_frida_trace_regs` | Trace CPU register values at function entry/exit. |
+| `rvs_frida_hook_return` | Intercept and force function return values. |
+| `rvs_frida_hooks_list` | List all active dynamic hooks. |
+| `rvs_frida_hook_remove` | Remove a dynamic hook by ID. |
+| `rvs_frida_script` | Inject and evaluate a custom JavaScript snippet or file. |
+| `rvs_frida_rpc` | Invoke an exported Frida RPC method (`rpc.exports`). |
+| `rvs_frida_mem_read` | Read raw bytes from live process memory. |
+| `rvs_frida_mem_write` | Live patch memory bytes in a running process. |
 
-### 6. Binary Patching & Composite Workflows (8 tools)
-| Tool Name | Parameters | Description | CLI Equivalent |
-|:---|:---|:---|:---|
-| `rvs_patch_instruction` | `file, addr, assembly, nop_bytes, backup` | Patch assembly instruction or write NOP sled with backup. | `rvs -f <file> patch instruction --addr <addr> --assembly <asm>` |
-| `rvs_patch_string` | `file, new_string, addr, backup` | Overwrite string literal with overflow protection. | `rvs -f <file> patch string --addr <addr> --new <str>` |
-| `rvs_patch_bytes` | `file, addr, hex_bytes, backup` | Write raw hex bytes at specified binary offset. | `rvs -f <file> patch bytes --addr <addr> --hex <hex>` |
-| `rvs_agent_patch_plan` | `file, plan, dry_run` | Execute multi-step patch plan with dry-run verification. | `rvs -f <file> agent patch-plan --plan <plan>` |
-| `rvs_triage_crash` | `file, args, timeout, compact` | Autonomous crash triage, fault address, and registers. | *(composite workflow)* |
-| `rvs_bypass_decision_gate` | `file, gate_addr, timeout, compact` | Analyze gate and synthesize bypass patch. | *(composite workflow)* |
-| `rvs_dump_decrypted_buffer` | `file, function, buffer_addr, buffer_len, compact` | Dump decrypted memory buffer at runtime breakpoint. | *(composite workflow)* |
-| `rvs_detect_anti_debug` | `file, compact` | Detect ptrace anti-debugging and anti-analysis gates. | *(composite workflow)* |
+### Android APK Analysis
+| Tool | Purpose |
+|:---|:---|
+| `rvs_apk_info` | Package metadata, manifest summary, DEX/SO inventory, language detection. |
+| `rvs_apk_manifest` | Permissions, components, SDK bounds, debuggable flag. |
+| `rvs_apk_dex` | DEX analysis: method disassembly, Smali formatting, pseudo-Java decompilation. |
+| `rvs_apk_native` | Native `.so` libraries, JNI exports, dynamic `RegisterNatives`, xrefs. |
+| `rvs_apk_resources` | Inspect and dump resources, ARSC string tables, layouts, assets. |
+| `rvs_apk_signature` | Extract and verify v1 JAR signatures, v2/v3 blocks, X.509 certs. |
 
-### 7. Android APK & Multi-Language Analysis (6 tools)
-| Tool Name | Parameters | Description | CLI Equivalent |
-|:---|:---|:---|:---|
-| `rvs_apk_info` | `file, compact` | Package metadata, manifest summary, DEX/SO inventory, multi-language detection. | `rvs apk inspect <file>` |
-| `rvs_apk_manifest` | `file, compact` | Permissions, activities, services, receivers, SDK bounds, debuggable flag. | `rvs apk manifest <file>` |
-| `rvs_apk_dex` | `file, dex_file, class, method, disasm, decompile, compact` | Dalvik DEX analysis, method disassembly, Smali formatting, pseudo-Java decompilation. | `rvs apk dex <file>` |
-| `rvs_apk_native` | `file, abi, library, symbol, xrefs, compact` | Native `.so` libraries, JNI exports, dynamic `RegisterNatives`, cross-references. | `rvs apk so <file>` |
-| `rvs_apk_resources` | `file, type, name, dump, compact` | Inspect and dump resources, ARSC string tables, layouts, assets. | `rvs apk resources <file>` |
-| `rvs_apk_signature` | `file, verify, compact` | Extract and verify v1 JAR signatures, v2/v3 signing blocks, X.509 certs. | `rvs apk signature <file>` |
+Parameter schemas and per-tool CLI equivalents are served over MCP. Run
+`rvs --help` for the CLI surface and `rvs <command> --help` for details.
 
 ---
 
