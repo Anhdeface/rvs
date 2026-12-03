@@ -11,6 +11,10 @@ use crate::error::AppError;
 use crate::apk::container::{ApkPackage, ApkSource};
 use crate::apk::sanitize::{decode_mutf8_lossy, sanitize_identifier};
 
+// The `dex` crate re-exports `scroll` so that `EncodedValue` can be decoded
+// directly from raw DEX bytes.
+use dex::scroll::Pread;
+
 /// Source position record from Dalvik debug_info_item.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DexSourcePosition {
@@ -349,12 +353,21 @@ fn is_debug_info_header_valid(bytes: &[u8], debug_info_off: usize, string_ids_si
     true
 }
 
-/// Inspects method code items in raw DEX bytes and sanitizes corrupted debug info offsets.
-/// If `debug_info_off` points outside the data section or beyond the buffer, zeroes it out
-/// and recomputes the SHA-1 and Adler32 checksums in the DEX header.
-pub fn normalize_dex_debug_info_offsets(bytes: &[u8]) -> Vec<u8> {
+/// Normalizes corrupted `debug_info_off` fields in a DEX buffer.
+///
+/// Returns [`Cow::Borrowed`] when the DEX is well formed and no rewrite is
+/// required, and [`Cow::Owned`] with a repaired copy when at least one offset
+/// had to be zeroed out.
+///
+/// The buffer is traversed exactly once. A first pass collects the offsets that
+/// need repair; only if that pass finds work is a copy of the payload
+/// allocated. This keeps the common (well-formed DEX) path allocation-free
+/// while avoiding a second full traversal of the class/method tables.
+pub fn normalize_dex_debug_info_offsets_cow(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    use std::borrow::Cow;
+
     if bytes.len() < 0x70 || !bytes.starts_with(b"dex\n") {
-        return bytes.to_vec();
+        return Cow::Borrowed(bytes);
     }
 
     let string_ids_size = u32::from_le_bytes([bytes[0x38], bytes[0x39], bytes[0x3A], bytes[0x3B]]) as usize;
@@ -363,59 +376,78 @@ pub fn normalize_dex_debug_info_offsets(bytes: &[u8]) -> Vec<u8> {
     let data_size = u32::from_le_bytes([bytes[0x68], bytes[0x69], bytes[0x6A], bytes[0x6B]]) as usize;
     let data_off = u32::from_le_bytes([bytes[0x6C], bytes[0x6D], bytes[0x6E], bytes[0x6F]]) as usize;
 
-    let mut normalized = bytes.to_vec();
-    let mut modified = false;
-    let data_end = data_off.saturating_add(data_size).min(normalized.len());
-
-    let max_class_defs = (normalized.len().saturating_sub(class_defs_off)) / 32;
+    let data_end = data_off.saturating_add(data_size).min(bytes.len());
+    let max_class_defs = (bytes.len().saturating_sub(class_defs_off)) / 32;
     let defs_count = class_defs_size.min(max_class_defs);
 
+    // Pass 1: collect the byte offsets of the `debug_info_off` fields that are
+    // corrupt. Nothing is written yet, so the buffer stays untouched.
+    let mut corrupt: Vec<usize> = Vec::new();
     for i in 0..defs_count {
         let def_off = class_defs_off + i * 32;
-        if def_off + 28 > normalized.len() {
+        if def_off + 28 > bytes.len() {
             break;
         }
         let class_data_off = u32::from_le_bytes([
-            normalized[def_off + 24],
-            normalized[def_off + 25],
-            normalized[def_off + 26],
-            normalized[def_off + 27],
+            bytes[def_off + 24],
+            bytes[def_off + 25],
+            bytes[def_off + 26],
+            bytes[def_off + 27],
         ]) as usize;
-        if class_data_off == 0 || class_data_off >= normalized.len() {
+        if class_data_off == 0 || class_data_off >= bytes.len() {
             continue;
         }
 
-        let (direct, virt) = extract_method_code_offsets(&normalized, class_data_off);
+        let (direct, virt) = extract_method_code_offsets(bytes, class_data_off);
         for code_off in direct.into_iter().chain(virt).flatten() {
             let c_off = code_off as usize;
-            if c_off + 12 <= normalized.len() {
+            if c_off + 12 <= bytes.len() {
                 let dbg_off = u32::from_le_bytes([
-                    normalized[c_off + 8],
-                    normalized[c_off + 9],
-                    normalized[c_off + 10],
-                    normalized[c_off + 11],
+                    bytes[c_off + 8],
+                    bytes[c_off + 9],
+                    bytes[c_off + 10],
+                    bytes[c_off + 11],
                 ]) as usize;
                 if dbg_off != 0
                     && (dbg_off < data_off
                         || dbg_off >= data_end
-                        || dbg_off >= normalized.len()
-                        || !is_debug_info_header_valid(&normalized, dbg_off, string_ids_size))
+                        || dbg_off >= bytes.len()
+                        || !is_debug_info_header_valid(bytes, dbg_off, string_ids_size))
                 {
-                    normalized[c_off + 8..c_off + 12].copy_from_slice(&[0, 0, 0, 0]);
-                    modified = true;
+                    corrupt.push(c_off + 8);
                 }
             }
         }
     }
 
-    if modified && normalized.len() >= 32 {
+    if corrupt.is_empty() {
+        return Cow::Borrowed(bytes);
+    }
+
+    // Pass 2: copy once, zero the corrupt offsets and recompute the checksums.
+    let mut normalized = bytes.to_vec();
+    for off in &corrupt {
+        normalized[*off..*off + 4].copy_from_slice(&[0, 0, 0, 0]);
+    }
+    if normalized.len() >= 32 {
         let sha1_digest = sha1(&normalized[32..]);
         normalized[12..32].copy_from_slice(&sha1_digest);
         let adler = adler32(&normalized[12..]);
         normalized[8..12].copy_from_slice(&adler.to_le_bytes());
     }
 
-    normalized
+    Cow::Owned(normalized)
+}
+
+/// Inspects method code items in raw DEX bytes and sanitizes corrupted debug info offsets.
+/// If `debug_info_off` points outside the data section or beyond the buffer, zeroes it out
+/// and recomputes the SHA-1 and Adler32 checksums in the DEX header.
+///
+/// This is the always-copying variant. Prefer
+/// [`normalize_dex_debug_info_offsets_cow`], which avoids the copy entirely for
+/// well-formed DEX files.
+pub fn normalize_dex_debug_info_offsets(bytes: &[u8]) -> Vec<u8> {
+    normalize_dex_debug_info_offsets_cow(bytes).into_owned()
 }
 
 /// Autonomous, resilient Dalvik debug_info_item bytecode state machine parser.
@@ -792,6 +824,346 @@ fn extract_annotations(set: &dex::annotation::AnnotationSetItem) -> Vec<DexAnnot
         .collect()
 }
 
+/// Decodes the static initial values of a class from its
+/// `static_values_off` `EncodedArrayItem`.
+///
+/// The `dex` crate exposes `EncodedArray::into_inner` only as `pub(crate)`,
+/// but `EncodedValue` implements `scroll`'s `TryFromCtx` publicly, so the
+/// array can be decoded element by element directly from the raw bytes.
+///
+/// The returned vector is positionally aligned with the class' static fields:
+/// a field without an explicit initializer has no entry.
+fn decode_static_values(
+    dex: &dex::Dex<&[u8]>,
+    bytes: &[u8],
+    static_values_off: u32,
+) -> Vec<dex::encoded_value::EncodedValue> {
+    let mut out = Vec::new();
+    if static_values_off == 0 {
+        return out;
+    }
+    let off = static_values_off as usize;
+    if off >= bytes.len() {
+        return out;
+    }
+
+    // `EncodedArrayItem` starts with the number of elements as a uleb128.
+    let mut cursor = off;
+    let count = match read_uleb128(bytes, &mut cursor) {
+        Some(v) => v as usize,
+        None => return out,
+    };
+    // Guard against a corrupt count claiming more entries than the file holds.
+    // Every encoded value occupies at least one byte.
+    if count > bytes.len().saturating_sub(cursor) {
+        return out;
+    }
+
+    for _ in 0..count {
+        if cursor >= bytes.len() {
+            break;
+        }
+        let remaining = &bytes[cursor..];
+        let mut local_offset = 0usize;
+        let decoded: Result<dex::encoded_value::EncodedValue, dex::Error> =
+            remaining.gread_with(&mut local_offset, dex);
+        match decoded {
+            Ok(value) => {
+                if local_offset == 0 {
+                    break;
+                }
+                out.push(value);
+                cursor += local_offset;
+            }
+            Err(_) => break,
+        }
+    }
+
+    out
+}
+
+/// A field entry decoded from a raw `ClassDataItem`.
+struct RawField {
+    /// Index into the DEX `field_ids` list.
+    field_id: u64,
+    /// Access flags of the field.
+    access_flags: u64,
+}
+
+/// A method entry decoded from a raw `ClassDataItem`.
+struct RawMethod {
+    /// Index into the DEX `method_ids` list.
+    method_id: u64,
+    /// Access flags of the method.
+    access_flags: u64,
+    /// Offset of the method's `CodeItem`, or 0 for abstract/native methods.
+    code_offset: u64,
+}
+
+/// A class' raw `ClassDataItem`, decoded without materializing any code item.
+struct RawClassData {
+    static_fields: Vec<RawField>,
+    instance_fields: Vec<RawField>,
+    direct_methods: Vec<RawMethod>,
+    virtual_methods: Vec<RawMethod>,
+}
+
+/// Decodes a `ClassDataItem` straight from the raw DEX bytes.
+///
+/// The `dex` crate exposes `EncodedMethod::method_id` only as `pub(crate)`, so
+/// the encoded lists cannot be mapped back to their `method_ids` / `field_ids`
+/// indices through the public API. Reading the `ClassDataItem` directly gives
+/// us those indices, the access flags and the code offsets in a single pass
+/// over the encoded data - and, crucially, without building a `CodeItem` for
+/// every method.
+fn decode_raw_class_data(bytes: &[u8], class_data_off: u32) -> Option<RawClassData> {
+    let mut off = class_data_off as usize;
+    if class_data_off == 0 || off >= bytes.len() {
+        return None;
+    }
+
+    let static_fields_len = read_uleb128(bytes, &mut off)? as usize;
+    let instance_fields_len = read_uleb128(bytes, &mut off)? as usize;
+    let direct_methods_len = read_uleb128(bytes, &mut off)? as usize;
+    let virtual_methods_len = read_uleb128(bytes, &mut off)? as usize;
+
+    // A corrupt length must not make us walk off the end of the buffer.
+    let max_items = bytes.len().saturating_sub(off);
+
+    let read_fields = |count: usize, off: &mut usize| -> Vec<RawField> {
+        let mut out = Vec::with_capacity(count.min(max_items));
+        let mut field_id: u64 = 0;
+        for _ in 0..count {
+            if *off >= bytes.len() {
+                break;
+            }
+            let idx_diff = match read_uleb128(bytes, off) {
+                Some(v) => v,
+                None => break,
+            };
+            let access_flags = match read_uleb128(bytes, off) {
+                Some(v) => v,
+                None => break,
+            };
+            field_id += idx_diff;
+            out.push(RawField {
+                field_id,
+                access_flags,
+            });
+        }
+        out
+    };
+
+    let read_methods = |count: usize, off: &mut usize| -> Vec<RawMethod> {
+        let mut out = Vec::with_capacity(count.min(max_items));
+        let mut method_id: u64 = 0;
+        for _ in 0..count {
+            if *off >= bytes.len() {
+                break;
+            }
+            let idx_diff = match read_uleb128(bytes, off) {
+                Some(v) => v,
+                None => break,
+            };
+            let access_flags = match read_uleb128(bytes, off) {
+                Some(v) => v,
+                None => break,
+            };
+            let code_offset = match read_uleb128(bytes, off) {
+                Some(v) => v,
+                None => break,
+            };
+            method_id += idx_diff;
+            out.push(RawMethod {
+                method_id,
+                access_flags,
+                code_offset,
+            });
+        }
+        out
+    };
+
+    let static_fields = read_fields(static_fields_len, &mut off);
+    let instance_fields = read_fields(instance_fields_len, &mut off);
+    let direct_methods = read_methods(direct_methods_len, &mut off);
+    let virtual_methods = read_methods(virtual_methods_len, &mut off);
+
+    Some(RawClassData {
+        static_fields,
+        instance_fields,
+        direct_methods,
+        virtual_methods,
+    })
+}
+
+/// Reads the method annotations of a class directly from its
+/// `AnnotationsDirectoryItem`.
+///
+/// The `dex` crate keeps the annotation directory's member lists private, so
+/// a class cannot be built without going through `Dex::classes()`, which also
+/// materializes every method's code item. Reading the directory layout
+/// ourselves keeps the annotation data reachable on the fast path.
+struct RawAnnotationSets {
+    /// Annotation sets for the class itself, keyed by nothing (class-level).
+    class_annotations: Vec<dex::annotation::AnnotationSetItem>,
+    /// Annotation sets for fields, keyed by field index.
+    field_annotations: std::collections::HashMap<u32, dex::annotation::AnnotationSetItem>,
+    /// Annotation sets for methods, keyed by method index.
+    method_annotations: std::collections::HashMap<u32, dex::annotation::AnnotationSetItem>,
+    /// Parameter annotation sets for methods, keyed by method index.
+    parameter_annotations: std::collections::HashMap<u32, dex::annotation::AnnotationSetRefList>,
+}
+
+/// Parses the `AnnotationsDirectoryItem` at `annotations_off` without using the
+/// `dex` crate's private accessors.
+fn read_raw_annotation_sets(
+    dex: &dex::Dex<&[u8]>,
+    bytes: &[u8],
+    annotations_off: u32,
+) -> RawAnnotationSets {
+    let mut out = RawAnnotationSets {
+        class_annotations: Vec::new(),
+        field_annotations: std::collections::HashMap::new(),
+        method_annotations: std::collections::HashMap::new(),
+        parameter_annotations: std::collections::HashMap::new(),
+    };
+
+    let off = annotations_off as usize;
+    if off == 0 || off + 16 > bytes.len() {
+        return out;
+    }
+
+    let rd_u32 = |o: usize| -> u32 {
+        u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]])
+    };
+
+    let class_annotations_off = rd_u32(off);
+    let fields_size = rd_u32(off + 4) as usize;
+    let methods_size = rd_u32(off + 8) as usize;
+    let params_size = rd_u32(off + 12) as usize;
+
+    if class_annotations_off != 0 {
+        if let Ok(set) = dex.get_annotation_set_item(class_annotations_off) {
+            out.class_annotations.push(set);
+        }
+    }
+
+    // field_annotations: (field_idx, annotation_set_off) pairs.
+    let mut p = off + 16;
+    for _ in 0..fields_size {
+        if p + 8 > bytes.len() {
+            break;
+        }
+        let field_idx = rd_u32(p);
+        let set_off = rd_u32(p + 4);
+        p += 8;
+        if set_off != 0 {
+            if let Ok(set) = dex.get_annotation_set_item(set_off) {
+                out.field_annotations.insert(field_idx, set);
+            }
+        }
+    }
+
+    // method_annotations: (method_idx, annotation_set_off) pairs.
+    for _ in 0..methods_size {
+        if p + 8 > bytes.len() {
+            break;
+        }
+        let method_idx = rd_u32(p);
+        let set_off = rd_u32(p + 4);
+        p += 8;
+        if set_off != 0 {
+            if let Ok(set) = dex.get_annotation_set_item(set_off) {
+                out.method_annotations.insert(method_idx, set);
+            }
+        }
+    }
+
+    // parameter_annotations: (method_idx, annotation_set_ref_list_off) pairs.
+    for _ in 0..params_size {
+        if p + 8 > bytes.len() {
+            break;
+        }
+        let method_idx = rd_u32(p);
+        let set_off = rd_u32(p + 4);
+        p += 8;
+        if set_off != 0 {
+            if let Ok(set) = dex.get_annotation_set_ref_list(set_off) {
+                out.parameter_annotations.insert(method_idx, set);
+            }
+        }
+    }
+
+    out
+}
+
+/// Resolves the parameter type descriptors of a method prototype.
+///
+/// `ProtoIdItem::params_off` points at a `type_list`: a `u32` count followed
+/// by that many `u16` type indices.
+fn resolve_param_descriptors(
+    dex: &dex::Dex<&[u8]>,
+    bytes: &[u8],
+    params_off: u32,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let off = params_off as usize;
+    if off == 0 || off + 4 > bytes.len() {
+        return out;
+    }
+    let count = u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]) as usize;
+    // Guard against a corrupt count claiming more entries than the file holds.
+    let max = (bytes.len().saturating_sub(off + 4)) / 2;
+    for i in 0..count.min(max) {
+        let to = off + 4 + i * 2;
+        let type_idx = u16::from_le_bytes([bytes[to], bytes[to + 1]]);
+        if let Ok(t) = dex.get_type(dex::jtype::TypeId::from(type_idx)) {
+            out.push(t.type_descriptor().to_string());
+        }
+    }
+    out
+}
+
+/// Resolves a field's sanitized name and type descriptor from its field id.
+fn resolve_field_identity(
+    dex: &dex::Dex<&[u8]>,
+    field_id: u64,
+) -> Option<(String, String)> {
+    let item = dex.get_field_item(field_id).ok()?;
+    let name = dex.get_string(*item.name_idx()).ok()?;
+    let jtype = dex.get_type(dex::jtype::TypeId::from(*item.type_idx())).ok()?;
+    Some((
+        sanitize_identifier(&name),
+        sanitize_identifier(&jtype.type_descriptor()),
+    ))
+}
+
+/// Resolves a method's sanitized name and JVM-style signature from its method id.
+///
+/// Returns `(name, "(paramTypes)returnType")`.
+fn resolve_method_identity(
+    dex: &dex::Dex<&[u8]>,
+    bytes: &[u8],
+    method_id: u64,
+) -> Option<(String, String)> {
+    let item = dex.get_method_item(method_id).ok()?;
+    let name = dex.get_string(item.name_idx()).ok()?;
+    let proto = dex.get_proto_item(dex::method::ProtoId::from(item.proto_idx())).ok()?;
+
+    let params = resolve_param_descriptors(dex, bytes, proto.params_off());
+    let return_type = dex.get_type(proto.return_type()).ok()?;
+
+    let mut signature = String::with_capacity(params.len() * 8 + 16);
+    signature.push('(');
+    for p in &params {
+        signature.push_str(&sanitize_identifier(p));
+    }
+    signature.push(')');
+    signature.push_str(&sanitize_identifier(&return_type.type_descriptor()));
+
+    Some((sanitize_identifier(&name), signature))
+}
+
 /// Parse raw Dalvik DEX binary bytes and return structured analysis result.
 pub fn parse_dex_bytes(bytes: &[u8], file_name: &str) -> Result<DexAnalysisResult, AppError> {
     if bytes.is_empty() {
@@ -811,9 +1183,16 @@ pub fn parse_dex_bytes(bytes: &[u8], file_name: &str) -> Result<DexAnalysisResul
         )));
     }
 
-    let normalized_bytes = normalize_dex_debug_info_offsets(bytes);
+    // Normalization is only required when a corrupted debug_info offset is
+    // detected. The normalizer returns `Cow::Borrowed` for well-formed DEX
+    // files, so the common path performs no allocation and no copy; only a
+    // genuinely corrupt DEX is duplicated and repaired.
+    let normalized = normalize_dex_debug_info_offsets_cow(bytes);
+    let normalized_bytes: &[u8] = normalized.as_ref();
 
-    let dex = dex::DexReader::from_vec(normalized_bytes.clone()).map_err(|e| {
+    // `DexReader::from_vec` accepts any `AsRef<[u8]>`, so we can borrow the
+    // buffer instead of cloning the entire DEX payload.
+    let dex = dex::DexReader::from_vec(normalized_bytes).map_err(|e| {
         AppError::InvalidBinary(format!("Failed to parse DEX '{}': {}", file_name, e))
     })?;
 
@@ -825,199 +1204,251 @@ pub fn parse_dex_bytes(bytes: &[u8], file_name: &str) -> Result<DexAnalysisResul
     let mut classes = Vec::new();
     let mut total_methods_count = 0;
 
-    for (class_def_res, class_res) in dex.class_defs().zip(dex.classes()) {
+    for class_def_res in dex.class_defs() {
         let class_def = match class_def_res {
             Ok(cd) => cd,
             Err(_) => continue,
         };
 
-        let class = match class_res {
-            Ok(c) => c,
+        // Fast path: build the class from the raw `ClassDefItem` and the raw
+        // `ClassDataItem`.
+        //
+        // `Dex::classes()` cannot be used here because it materializes a
+        // `CodeItem` (bytecode + try/catch tables + a `DebugInfoItem`) for
+        // every single method. `rvs` never reads any of that: code offsets
+        // come straight from the raw bytes and the debug info is parsed by
+        // `parse_debug_info_resilient`. The eager parse therefore cost roughly
+        // a third of the whole DEX parse and was pure waste.
+        let class_data = decode_raw_class_data(&normalized_bytes, class_def.class_data_off());
+
+        let class_name = match dex.get_type(class_def.class_idx()) {
+            Ok(t) => sanitize_identifier(t.type_descriptor()),
             Err(_) => continue,
         };
 
-        let class_name = sanitize_identifier(class.jtype().type_descriptor());
-
-        let super_class = class.super_class().and_then(|id| {
-            dex.get_type(id)
+        let super_class = if class_def.superclass_idx() == dex::NO_INDEX {
+            None
+        } else {
+            dex.get_type(class_def.superclass_idx())
                 .ok()
                 .map(|t| sanitize_identifier(t.type_descriptor()))
-        });
-
-        let access_flags = class.access_flags().bits();
-
-        let interfaces: Vec<String> = class
-            .interfaces()
-            .iter()
-            .map(|t| sanitize_identifier(t.type_descriptor()))
-            .collect();
-
-        let source_file = class.source_file().map(|s| s.to_string());
-        let class_annotations = extract_annotations(class.annotations());
-
-        // Extract code offsets for direct and virtual methods from class_data
-        let (direct_offsets, virtual_offsets) = if class_def.class_data_off() != 0 {
-            extract_method_code_offsets(&normalized_bytes, class_def.class_data_off() as usize)
-        } else {
-            (Vec::new(), Vec::new())
         };
 
+        let access_flags = class_def.access_flags();
+
+        let interfaces: Vec<String> = match dex.get_interfaces(class_def.interfaces_off()) {
+            Ok(list) => list
+                .iter()
+                .map(|t| sanitize_identifier(t.type_descriptor()))
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+
+        let source_file = dex
+            .get_source_file(class_def.source_file_idx())
+            .ok()
+            .flatten()
+            .map(|s| s.to_string());
+
+        let annot_sets = read_raw_annotation_sets(&dex, &normalized_bytes, class_def.annotations_off());
+        let class_annotations = annot_sets
+            .class_annotations
+            .first()
+            .map(|set| extract_annotations(set))
+            .unwrap_or_default();
+
+        // Code offsets come straight from the raw `ClassDataItem`, which
+        // `decode_raw_class_data` already walked.
         let mut class_fields = Vec::new();
         let mut detailed_fields = Vec::new();
         let mut class_methods = Vec::new();
 
-        // Collect static fields
-        for f in class.static_fields() {
-            let name = sanitize_identifier(f.name());
-            let type_desc = sanitize_identifier(f.jtype().type_descriptor());
-            let f_access = f.access_flags().bits() as u32;
-            let initial_value = f.initial_value().map(format_encoded_value);
-            let f_annots = extract_annotations(f.annotations());
-            detailed_fields.push(DexFieldSummary {
-                name: name.clone(),
-                type_descriptor: type_desc,
-                access_flags: f_access,
-                is_static: true,
-                initial_value,
-                annotations: f_annots,
-            });
-            class_fields.push(name);
-        }
+        if let Some(cdata) = &class_data {
+            // Static field initial values live in the class's
+            // `static_values_off` encoded array, positionally aligned with the
+            // static field list.
+            let static_values = decode_static_values(&dex, &normalized_bytes, class_def.static_values_off());
 
-        // Collect instance fields
-        for f in class.instance_fields() {
-            let name = sanitize_identifier(f.name());
-            let type_desc = sanitize_identifier(f.jtype().type_descriptor());
-            let f_access = f.access_flags().bits() as u32;
-            let f_annots = extract_annotations(f.annotations());
-            detailed_fields.push(DexFieldSummary {
-                name: name.clone(),
-                type_descriptor: type_desc,
-                access_flags: f_access,
-                is_static: false,
-                initial_value: None,
-                annotations: f_annots,
-            });
-            class_fields.push(name);
-        }
+            // Collect static fields
+            for (i, f) in cdata.static_fields.iter().enumerate() {
+                let (name, type_desc) = match resolve_field_identity(&dex, f.field_id) {
+                    Some(v) => v,
+                    None => continue,
+                };
+                let f_access = f.access_flags as u32;
+                let initial_value = static_values
+                    .get(i)
+                    .map(format_encoded_value);
+                let f_annots = annot_sets
+                    .field_annotations
+                    .get(&(f.field_id as u32))
+                    .map(|s| extract_annotations(s))
+                    .unwrap_or_default();
+                detailed_fields.push(DexFieldSummary {
+                    name: name.clone(),
+                    type_descriptor: type_desc,
+                    access_flags: f_access,
+                    is_static: true,
+                    initial_value,
+                    annotations: f_annots,
+                });
+                class_fields.push(name);
+            }
 
-        // Direct methods
-        for (idx, m) in class.direct_methods().iter().enumerate() {
-            let name = sanitize_identifier(m.name());
-            let params_str: String = m
-                .params()
-                .iter()
-                .map(|p| sanitize_identifier(p.type_descriptor()))
-                .collect();
-            let signature = format!("({}){}", params_str, sanitize_identifier(m.return_type().type_descriptor()));
-            let m_access = m.access_flags().bits() as u32;
-            let code_offset = direct_offsets.get(idx).copied().flatten();
-            let m_annotations = extract_annotations(m.annotations());
+            // Collect instance fields
+            for f in &cdata.instance_fields {
+                let (name, type_desc) = match resolve_field_identity(&dex, f.field_id) {
+                    Some(v) => v,
+                    None => continue,
+                };
+                let f_access = f.access_flags as u32;
+                let f_annots = annot_sets
+                    .field_annotations
+                    .get(&(f.field_id as u32))
+                    .map(|s| extract_annotations(s))
+                    .unwrap_or_default();
+                detailed_fields.push(DexFieldSummary {
+                    name: name.clone(),
+                    type_descriptor: type_desc,
+                    access_flags: f_access,
+                    is_static: false,
+                    initial_value: None,
+                    annotations: f_annots,
+                });
+                class_fields.push(name);
+            }
 
-            let (registers_size, insns_size, debug_info) = if let Some(off) = code_offset {
-                let off_usize = off as usize;
-                if off_usize + 16 <= normalized_bytes.len() {
-                    let reg_sz = u16::from_le_bytes([normalized_bytes[off_usize], normalized_bytes[off_usize + 1]]);
-                    let dbg_off = u32::from_le_bytes([
-                        normalized_bytes[off_usize + 8],
-                        normalized_bytes[off_usize + 9],
-                        normalized_bytes[off_usize + 10],
-                        normalized_bytes[off_usize + 11],
-                    ]) as usize;
-                    let ins_sz = u32::from_le_bytes([
-                        normalized_bytes[off_usize + 12],
-                        normalized_bytes[off_usize + 13],
-                        normalized_bytes[off_usize + 14],
-                        normalized_bytes[off_usize + 15],
-                    ]);
-                    let dbg = if dbg_off > 0 {
-                        parse_debug_info_resilient(&normalized_bytes, dbg_off, &strings, reg_sz)
-                    } else {
-                        None
+            // Direct methods
+            for m in &cdata.direct_methods {
+                let (name, signature) =
+                    match resolve_method_identity(&dex, &normalized_bytes, m.method_id) {
+                        Some(v) => v,
+                        None => continue,
                     };
-                    (Some(reg_sz), Some(ins_sz), dbg)
+                let m_access = m.access_flags as u32;
+                let code_offset = if m.code_offset != 0 {
+                    Some(m.code_offset)
+                } else {
+                    None
+                };
+                let m_annotations = annot_sets
+                    .method_annotations
+                    .get(&(m.method_id as u32))
+                    .map(|s| extract_annotations(s))
+                    .unwrap_or_default();
+
+                let (registers_size, insns_size, debug_info) = if let Some(off) = code_offset {
+                    let off_usize = off as usize;
+                    if off_usize + 16 <= normalized_bytes.len() {
+                        let reg_sz = u16::from_le_bytes([normalized_bytes[off_usize], normalized_bytes[off_usize + 1]]);
+                        let dbg_off = u32::from_le_bytes([
+                            normalized_bytes[off_usize + 8],
+                            normalized_bytes[off_usize + 9],
+                            normalized_bytes[off_usize + 10],
+                            normalized_bytes[off_usize + 11],
+                        ]) as usize;
+                        let ins_sz = u32::from_le_bytes([
+                            normalized_bytes[off_usize + 12],
+                            normalized_bytes[off_usize + 13],
+                            normalized_bytes[off_usize + 14],
+                            normalized_bytes[off_usize + 15],
+                        ]);
+                        let dbg = if dbg_off > 0 {
+                            parse_debug_info_resilient(&normalized_bytes, dbg_off, &strings, reg_sz)
+                        } else {
+                            None
+                        };
+                        (Some(reg_sz), Some(ins_sz), dbg)
+                    } else {
+                        (None, None, None)
+                    }
                 } else {
                     (None, None, None)
-                }
-            } else {
-                (None, None, None)
-            };
+                };
 
-            class_methods.push(DexMethodSummary {
-                name,
-                signature,
-                access_flags: m_access,
-                code_offset,
-                registers_size,
-                insns_size,
-                debug_info,
-                disassembly: None,
-                smali: None,
-                decompiled: None,
-                cfg: None,
-                xrefs: None,
-                annotations: m_annotations,
-            });
-        }
+                class_methods.push(DexMethodSummary {
+                    name,
+                    signature,
+                    access_flags: m_access,
+                    code_offset,
+                    registers_size,
+                    insns_size,
+                    debug_info,
+                    disassembly: None,
+                    smali: None,
+                    decompiled: None,
+                    cfg: None,
+                    xrefs: None,
+                    annotations: m_annotations,
+                });
+            }
 
-        // Virtual methods
-        for (idx, m) in class.virtual_methods().iter().enumerate() {
-            let name = sanitize_identifier(m.name());
-            let params_str: String = m
-                .params()
-                .iter()
-                .map(|p| sanitize_identifier(p.type_descriptor()))
-                .collect();
-            let signature = format!("({}){}", params_str, sanitize_identifier(m.return_type().type_descriptor()));
-            let m_access = m.access_flags().bits() as u32;
-            let code_offset = virtual_offsets.get(idx).copied().flatten();
-            let m_annotations = extract_annotations(m.annotations());
-
-            let (registers_size, insns_size, debug_info) = if let Some(off) = code_offset {
-                let off_usize = off as usize;
-                if off_usize + 16 <= normalized_bytes.len() {
-                    let reg_sz = u16::from_le_bytes([normalized_bytes[off_usize], normalized_bytes[off_usize + 1]]);
-                    let dbg_off = u32::from_le_bytes([
-                        normalized_bytes[off_usize + 8],
-                        normalized_bytes[off_usize + 9],
-                        normalized_bytes[off_usize + 10],
-                        normalized_bytes[off_usize + 11],
-                    ]) as usize;
-                    let ins_sz = u32::from_le_bytes([
-                        normalized_bytes[off_usize + 12],
-                        normalized_bytes[off_usize + 13],
-                        normalized_bytes[off_usize + 14],
-                        normalized_bytes[off_usize + 15],
-                    ]);
-                    let dbg = if dbg_off > 0 {
-                        parse_debug_info_resilient(&normalized_bytes, dbg_off, &strings, reg_sz)
-                    } else {
-                        None
+            // Virtual methods
+            for m in &cdata.virtual_methods {
+                let (name, signature) =
+                    match resolve_method_identity(&dex, &normalized_bytes, m.method_id) {
+                        Some(v) => v,
+                        None => continue,
                     };
-                    (Some(reg_sz), Some(ins_sz), dbg)
+                let m_access = m.access_flags as u32;
+                let code_offset = if m.code_offset != 0 {
+                    Some(m.code_offset)
+                } else {
+                    None
+                };
+                let m_annotations = annot_sets
+                    .method_annotations
+                    .get(&(m.method_id as u32))
+                    .map(|s| extract_annotations(s))
+                    .unwrap_or_default();
+
+                let (registers_size, insns_size, debug_info) = if let Some(off) = code_offset {
+                    let off_usize = off as usize;
+                    if off_usize + 16 <= normalized_bytes.len() {
+                        let reg_sz = u16::from_le_bytes([normalized_bytes[off_usize], normalized_bytes[off_usize + 1]]);
+                        let dbg_off = u32::from_le_bytes([
+                            normalized_bytes[off_usize + 8],
+                            normalized_bytes[off_usize + 9],
+                            normalized_bytes[off_usize + 10],
+                            normalized_bytes[off_usize + 11],
+                        ]) as usize;
+                        let ins_sz = u32::from_le_bytes([
+                            normalized_bytes[off_usize + 12],
+                            normalized_bytes[off_usize + 13],
+                            normalized_bytes[off_usize + 14],
+                            normalized_bytes[off_usize + 15],
+                        ]);
+                        let dbg = if dbg_off > 0 {
+                            parse_debug_info_resilient(&normalized_bytes, dbg_off, &strings, reg_sz)
+                        } else {
+                            None
+                        };
+                        (Some(reg_sz), Some(ins_sz), dbg)
+                    } else {
+                        (None, None, None)
+                    }
                 } else {
                     (None, None, None)
-                }
-            } else {
-                (None, None, None)
-            };
+                };
 
-            class_methods.push(DexMethodSummary {
-                name,
-                signature,
-                access_flags: m_access,
-                code_offset,
-                registers_size,
-                insns_size,
-                debug_info,
-                disassembly: None,
-                smali: None,
-                decompiled: None,
-                cfg: None,
-                xrefs: None,
-                annotations: m_annotations,
-            });
+                class_methods.push(DexMethodSummary {
+                    name,
+                    signature,
+                    access_flags: m_access,
+                    code_offset,
+                    registers_size,
+                    insns_size,
+                    debug_info,
+                    disassembly: None,
+                    smali: None,
+                    decompiled: None,
+                    cfg: None,
+                    xrefs: None,
+                    annotations: m_annotations,
+                });
+            }
         }
+
 
         total_methods_count += class_methods.len();
 
@@ -1385,9 +1816,12 @@ fn extract_field_ref(dis: &str) -> Option<String> {
 }
 
 /// Populates cross-references (callers, callees, strings, fields read/written) across all classes.
+///
+/// The DEX payload map is keyed by DEX entry name and holds shared buffers so
+/// that a single DEX registered under several keys is not duplicated in memory.
 pub fn populate_multidex_xrefs(
     classes: &mut [DexClassSummary],
-    dex_bytes_map: &std::collections::HashMap<String, Vec<u8>>,
+    dex_bytes_map: &std::collections::HashMap<String, std::sync::Arc<Vec<u8>>>,
 ) {
     use std::collections::BTreeSet;
 
@@ -1484,30 +1918,70 @@ pub fn populate_multidex_xrefs(
 // -----------------------------------------------------------------------------
 
 impl ApkPackage {
+    /// Analyze Dalvik DEX files contained in this Android artifact, sharing the
+    /// parsed results with the package's internal cache.
+    ///
+    /// This is the zero-copy counterpart of [`ApkPackage::analyze_dex`]: the
+    /// returned results are the very same allocations the cache holds, so a
+    /// caller that only needs to read the classes does not pay for cloning the
+    /// full string pool and method table.
+    ///
+    /// If `dex_name` is Some, analyzes only the matching DEX entry;
+    /// otherwise analyzes all DEX entries present in the package.
+    pub fn analyze_dex_shared(
+        &self,
+        dex_name: Option<&str>,
+    ) -> Result<Vec<std::sync::Arc<DexAnalysisResult>>, AppError> {
+        if let Some(target) = dex_name {
+            let entry = self
+                .dex_entries
+                .iter()
+                .find(|e| e.name == target || e.name.ends_with(target))
+                .ok_or_else(|| {
+                    AppError::FileNotFound(format!(
+                        "DEX entry '{}' not found in package",
+                        target
+                    ))
+                })?;
+            return Ok(vec![self.parse_dex_entry_cached(entry)?]);
+        }
+
+        if self.dex_entries.is_empty() {
+            if let ApkSource::Standalone(p) = &self.source {
+                if p.extension().is_some_and(|e| e == "dex") {
+                    let bytes = std::fs::read(p)?;
+                    let fname = p.file_name().unwrap_or_default().to_string_lossy().to_string();
+                    let analysis = parse_dex_bytes(&bytes, &fname)?;
+                    return Ok(vec![std::sync::Arc::new(analysis)]);
+                }
+            }
+            return Ok(Vec::new());
+        }
+
+        let mut results = Vec::with_capacity(self.dex_entries.len());
+        for entry in &self.dex_entries {
+            results.push(self.parse_dex_entry_cached(entry)?);
+        }
+        Ok(results)
+    }
+
     /// Analyze Dalvik DEX files contained in this Android artifact.
     ///
     /// If `dex_name` is Some, analyzes only the matching DEX entry;
     /// otherwise analyzes all DEX entries present in the package.
     pub fn analyze_dex(&self, dex_name: Option<&str>) -> Result<Vec<DexAnalysisResult>, AppError> {
+        // Parsed DEX payloads are memoized on the package handle, so repeated
+        // calls (e.g. from `detect_languages` and the agent summary) reuse the
+        // previously computed analysis instead of re-parsing every DEX file.
+        //
+        // The memoized value is shared behind an `Arc`; the public API still
+        // hands back an owned `DexAnalysisResult`, so the clone happens once
+        // here instead of on every internal cache lookup.
         let analyze_single_entry = |entry: &crate::apk::container::ApkEntry| -> Result<DexAnalysisResult, AppError> {
-            if entry.name == "smali"
-                || entry.name.starts_with("smali_classes")
-                || entry.path.as_ref().map(|p| p.is_dir()).unwrap_or(false)
-            {
-                if let Some(p) = &entry.path {
-                    if p.is_dir() {
-                        return crate::apk::container::parse_smali_directory(p);
-                    }
-                }
-                if let ApkSource::Directory(base) = &self.source {
-                    let dir_path = base.join(&entry.name);
-                    if dir_path.is_dir() {
-                        return crate::apk::container::parse_smali_directory(&dir_path);
-                    }
-                }
+            if let Some(cached) = self.cached_dex_analysis(entry) {
+                return Ok((*cached).clone());
             }
-            let bytes = self.read_entry(&entry.name)?;
-            parse_dex_bytes(&bytes, &entry.name)
+            self.parse_dex_entry(entry)
         };
 
         if let Some(target) = dex_name {

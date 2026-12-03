@@ -1786,7 +1786,7 @@ pub struct CompactNativeLibraryAnalysis {
     pub imports: Vec<String>,
     pub reg_natives: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub xrefs: Option<std::collections::HashMap<String, crate::analysis::xrefs::XrefsResponse>>,
+    pub xrefs: Option<std::collections::BTreeMap<String, crate::analysis::xrefs::XrefsResponse>>,
 }
 
 impl From<&NativeLibraryAnalysis> for CompactNativeLibraryAnalysis {

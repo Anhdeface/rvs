@@ -175,41 +175,86 @@ pub fn analyze_xrefs(
     direction: XrefDirection,
     kind_filter: Option<XrefKindFilter>,
 ) -> Result<XrefsResponse, AppError> {
+    analyze_xrefs_with(driver, target, direction, kind_filter, true)
+}
+
+/// Same as [`analyze_xrefs`] but allows the caller to control whether the
+/// radare2 auto-analysis pass (`aaa`) is executed before the xref queries.
+///
+/// Re-running `aaa` inside a session that has already been analysed is
+/// *not* idempotent in radare2: the second pass re-analyses functions that were
+/// deepened by a previous `axf`/`axff` query, which yields additional xrefs that
+/// a pristine session never reports. Executing the analysis exactly once and
+/// then querying every target keeps the result identical to what a
+/// per-target analysis would have produced, while paying the analysis cost
+/// only once.
+pub fn analyze_xrefs_with(
+    driver: &R2Driver,
+    target: &str,
+    direction: XrefDirection,
+    kind_filter: Option<XrefKindFilter>,
+    run_analysis: bool,
+) -> Result<XrefsResponse, AppError> {
     let target_addr = match driver.resolve_address(target) {
-        Ok(addr) if addr == u64::MAX => {
-            return Ok(XrefsResponse {
-                target: target.to_string(),
-                target_addr: addr,
-                target_addr_hex: format!("{:#x}", addr),
-                direction: direction.to_string(),
-                count: 0,
-                xrefs: Vec::new(),
-                xrefs_to: Vec::new(),
-                xrefs_from: Vec::new(),
-            });
-        }
         Ok(addr) => addr,
         Err(_) => {
             // If symbol cannot be resolved, return clean empty response
-            return Ok(XrefsResponse {
-                target: target.to_string(),
-                target_addr: 0,
-                target_addr_hex: "0x0".to_string(),
-                direction: direction.to_string(),
-                count: 0,
-                xrefs: Vec::new(),
-                xrefs_to: Vec::new(),
-                xrefs_from: Vec::new(),
-            });
+            return Ok(empty_xrefs_response(target, direction));
         }
     };
+    collect_xrefs_at(driver, target, target_addr, direction, kind_filter, run_analysis)
+}
+
+/// Builds an empty, well-formed response for a target that could not be resolved.
+fn empty_xrefs_response(target: &str, direction: XrefDirection) -> XrefsResponse {
+    XrefsResponse {
+        target: target.to_string(),
+        target_addr: 0,
+        target_addr_hex: "0x0".to_string(),
+        direction: direction.to_string(),
+        count: 0,
+        xrefs: Vec::new(),
+        xrefs_to: Vec::new(),
+        xrefs_from: Vec::new(),
+    }
+}
+
+/// Collects the cross references of `target` that lives at `target_addr`.
+///
+/// Splitting the address resolution from the query allows the batch variant to
+/// resolve every address once and then issue a single analysis pass for the
+/// whole batch.
+fn collect_xrefs_at(
+    driver: &R2Driver,
+    target: &str,
+    target_addr: u64,
+    direction: XrefDirection,
+    kind_filter: Option<XrefKindFilter>,
+    run_analysis: bool,
+) -> Result<XrefsResponse, AppError> {
+    if target_addr == u64::MAX {
+        return Ok(XrefsResponse {
+            target: target.to_string(),
+            target_addr,
+            target_addr_hex: format!("{:#x}", target_addr),
+            direction: direction.to_string(),
+            count: 0,
+            xrefs: Vec::new(),
+            xrefs_to: Vec::new(),
+            xrefs_from: Vec::new(),
+        });
+    }
     let target_addr_hex = format!("{:#x}", target_addr);
 
     let mut to_entries = Vec::new();
     let mut from_entries = Vec::new();
 
     if direction == XrefDirection::All {
-        let cmd_axt = format!("aaa; axtj @ {}", target_addr_hex);
+        let cmd_axt = if run_analysis {
+            format!("aaa; axtj @ {}", target_addr_hex)
+        } else {
+            format!("axtj @ {}", target_addr_hex)
+        };
         let cmd_axf = format!("axfj @ {}", target_addr_hex);
         let cmd_axff = format!("axffj @ {}", target_addr_hex);
         let batch = driver.cmd_batch(&[&cmd_axt, &cmd_axf, &cmd_axff])?;
@@ -293,7 +338,11 @@ pub fn analyze_xrefs(
             });
         }
     } else if direction == XrefDirection::To {
-        let cmd_axt = format!("aaa; axtj @ {}", target_addr_hex);
+        let cmd_axt = if run_analysis {
+            format!("aaa; axtj @ {}", target_addr_hex)
+        } else {
+            format!("axtj @ {}", target_addr_hex)
+        };
         let raw_axt: Vec<RawR2XrefTo> = driver.cmdj(&cmd_axt).unwrap_or_default();
 
         for item in raw_axt {
@@ -322,7 +371,11 @@ pub fn analyze_xrefs(
             });
         }
     } else {
-        let cmd_axf = format!("aaa; axfj @ {}", target_addr_hex);
+        let cmd_axf = if run_analysis {
+            format!("aaa; axfj @ {}", target_addr_hex)
+        } else {
+            format!("axfj @ {}", target_addr_hex)
+        };
         let cmd_axff = format!("axffj @ {}", target_addr_hex);
         let batch = driver.cmd_batch(&[&cmd_axf, &cmd_axff])?;
 
@@ -449,4 +502,49 @@ pub fn analyze_xrefs(
         xrefs_to: to_entries,
         xrefs_from: from_entries,
     })
+}
+
+/// Analyzes cross references for several targets inside a single radare2
+/// session.
+///
+/// The radare2 auto-analysis pass is executed exactly once for the whole batch
+/// and the remaining targets are queried on the already-analysed session. This
+/// keeps the produced data identical to running a dedicated analysis per
+/// target, while avoiding one process spawn and one full analysis per target.
+///
+/// Targets that cannot be resolved or analysed are skipped, mirroring the
+/// per-target error handling of [`analyze_xrefs`].
+pub fn analyze_xrefs_batch(
+    driver: &R2Driver,
+    targets: &[String],
+    direction: XrefDirection,
+    kind_filter: Option<XrefKindFilter>,
+) -> Result<std::collections::BTreeMap<String, XrefsResponse>, AppError> {
+    let mut out = std::collections::BTreeMap::new();
+    if targets.is_empty() {
+        return Ok(out);
+    }
+
+    // Resolve every target up-front so the single analysis pass can be issued
+    // before the first xref query.
+    let mut resolved: Vec<(String, u64)> = Vec::with_capacity(targets.len());
+    for target in targets {
+        if let Ok(addr) = driver.resolve_address(target) {
+            resolved.push((target.clone(), addr));
+        }
+    }
+
+    // One analysis pass for the entire batch.
+    let _ = driver.cmd("aaa");
+
+    for (target, addr) in resolved {
+        if addr == u64::MAX {
+            continue;
+        }
+        if let Ok(resp) = collect_xrefs_at(driver, &target, addr, direction, kind_filter, false) {
+            out.insert(target, resp);
+        }
+    }
+
+    Ok(out)
 }

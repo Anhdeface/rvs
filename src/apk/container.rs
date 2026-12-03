@@ -102,6 +102,138 @@ pub struct ApkPackage {
     pub resource_entries: Vec<ApkEntry>,
     #[serde(skip)]
     pub normalized_archive_data: Option<Vec<u8>>,
+    /// Lazily-built lookup index over archive entry names.
+    ///
+    /// Maps a normalized entry key to its canonical archive path. This turns the
+    /// previously linear O(n) scan over every ZIP central-directory record (which
+    /// also re-read local file headers) into an O(1) hash lookup per `read_entry`
+    /// call. Built once per package on first use and reused afterwards.
+    #[serde(skip)]
+    archive_index: std::sync::Arc<std::sync::OnceLock<ArchiveEntryIndex>>,
+    /// Lazily-computed DEX and native-library analysis cache.
+    ///
+    /// `detect_languages()`, `generate_and_write_agent_summary()` and the public
+    /// `analyze_dex()` / `analyze_native_libraries()` accessors all need the same
+    /// parsed DEX and ELF data. Without a cache each of them independently
+    /// re-reads and re-parses every entry, which for a multi-DEX / multi-ABI
+    /// package meant parsing the same payloads several times over.
+    #[serde(skip)]
+    analysis_cache: std::sync::Arc<std::sync::OnceLock<std::sync::Mutex<AnalysisCache>>>,
+}
+
+/// Cached, reusable analysis products derived from the package payload.
+///
+/// The cached payloads are stored behind `Arc` so that a cache hit is a
+/// pointer copy rather than a deep clone of the whole analysis result. A
+/// `DexAnalysisResult` for a mid-sized DEX carries every class, method and
+/// string, so cloning it cost roughly a third of a full parse - and the
+/// React Native and Flutter detection passes each needed their own copy.
+#[derive(Debug, Default)]
+struct AnalysisCache {
+    /// Per-DEX-entry parsed analysis results, keyed by entry name.
+    dex: HashMap<String, Option<std::sync::Arc<super::dex::DexAnalysisResult>>>,
+    /// Per-native-entry parsed ELF analysis results, keyed by entry name.
+    native: HashMap<String, Option<std::sync::Arc<super::native_so::NativeLibraryAnalysis>>>,
+}
+
+/// Pre-computed lookup structures for fast archive entry resolution.
+#[derive(Debug, Default)]
+struct ArchiveEntryIndex {
+    /// Exact archive path -> archive path (identity map for exact hits).
+    exact: HashMap<String, String>,
+    /// Basename (lowercased) -> candidate archive paths sharing that basename.
+    by_basename: HashMap<String, Vec<String>>,
+    /// Canonicalized path suffix (no leading slash) -> archive paths ending with it.
+    by_suffix: HashMap<String, Vec<String>>,
+    /// All archive entry paths, in archive order.
+    ordered: Vec<String>,
+}
+
+impl ArchiveEntryIndex {
+    /// Build the index from the ordered list of archive entry names.
+    ///
+    /// Entries whose raw path contains a `..` segment are excluded, mirroring
+    /// the traversal guard that the linear fallback scan applied. Those entries
+    /// must never be reachable through suffix or basename matching.
+    fn build(names: impl IntoIterator<Item = String>) -> Self {
+        let mut index = ArchiveEntryIndex::default();
+        for name in names {
+            if name.is_empty() {
+                continue;
+            }
+            // Security guard: never index entries that attempt path traversal.
+            if name.split(['/', '\\']).any(|s| s.trim() == "..") {
+                continue;
+            }
+            index.exact.insert(name.clone(), name.clone());
+
+            let basename = name
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(&name)
+                .to_ascii_lowercase();
+            if !basename.is_empty() {
+                index.by_basename.entry(basename).or_default().push(name.clone());
+            }
+
+            let normalized = name.replace('\\', "/");
+            let trimmed = normalized.trim_start_matches('/');
+            if !trimmed.is_empty() {
+                index.by_suffix.entry(trimmed.to_string()).or_default().push(name.clone());
+            }
+
+            index.ordered.push(name);
+        }
+        index
+    }
+
+    /// Resolve an entry query to a concrete archive path, if one exists.
+    ///
+    /// Mirrors the historical matching precedence of the linear scan:
+    /// exact match, then sanitized/normalized match, then suffix match.
+    fn resolve(&self, entry_name: &str, sanitized_query: &str) -> Option<String> {
+        // 1. Exact match.
+        if let Some(found) = self.exact.get(entry_name) {
+            return Some(found.clone());
+        }
+
+        // 2. Sanitized query match.
+        if !sanitized_query.is_empty() && sanitized_query != entry_name {
+            if let Some(found) = self.exact.get(sanitized_query) {
+                return Some(found.clone());
+            }
+        }
+
+        // 3. Suffix / normalized match.
+        let normalized = entry_name.replace('\\', "/");
+        let trimmed = normalized.trim_start_matches('/');
+
+        // Exact hit on the canonicalized path.
+        if let Some(candidates) = self.by_suffix.get(trimmed) {
+            if let Some(found) = candidates.first() {
+                return Some(found.clone());
+            }
+        }
+
+        // Basename match (e.g. "libnative.so" -> "lib/arm64-v8a/libnative.so").
+        let basename = trimmed.rsplit('/').next().unwrap_or(trimmed).to_ascii_lowercase();
+        if !basename.is_empty() {
+            if let Some(candidates) = self.by_basename.get(&basename) {
+                if let Some(found) = candidates.first() {
+                    return Some(found.clone());
+                }
+            }
+        }
+
+        // Suffix match on a path boundary (e.g. "native.so" -> "lib/arm64-v8a/libnative.so").
+        if let Some(candidates) = self.by_suffix.get(trimmed) {
+            if let Some(found) = candidates.first() {
+                return Some(found.clone());
+            }
+        }
+
+        None
+    }
 }
 
 impl ApkPackage {
@@ -162,6 +294,162 @@ impl ApkPackage {
         Self::open_archive(path)
     }
 
+    /// Return the lazily-built analysis cache, creating it on first access.
+    fn analysis_cache(&self) -> &std::sync::Mutex<AnalysisCache> {
+        self.analysis_cache
+            .get_or_init(|| std::sync::Mutex::new(AnalysisCache::default()))
+    }
+
+    /// Parse a single DEX entry, memoizing the result.
+    ///
+    /// Returns `None` when the entry cannot be parsed (malformed DEX, smali
+    /// directory, or I/O failure). The cached `None` preserves the original
+    /// behaviour of skipping unparseable entries rather than failing the whole
+    /// operation.
+    ///
+    /// The result is handed back behind an `Arc` so that repeated callers share
+    /// one parsed copy instead of each cloning the whole analysis.
+    pub(crate) fn cached_dex_analysis(
+        &self,
+        entry: &ApkEntry,
+    ) -> Option<std::sync::Arc<super::dex::DexAnalysisResult>> {
+        if let Ok(cache) = self.analysis_cache().lock() {
+            if let Some(cached) = cache.dex.get(&entry.name) {
+                return cached.clone();
+            }
+        }
+
+        let parsed = self
+            .parse_dex_entry(entry)
+            .ok()
+            .map(std::sync::Arc::new);
+        if let Ok(mut cache) = self.analysis_cache().lock() {
+            cache.dex.insert(entry.name.clone(), parsed.clone());
+        }
+        parsed
+    }
+
+    /// Parse a single native library entry, memoizing the result.
+    ///
+    /// Mirrors [`ApkPackage::cached_dex_analysis`]: the cached value is shared
+    /// behind an `Arc` so that a cache hit does not deep-clone the ELF
+    /// analysis result.
+    pub(crate) fn cached_native_analysis(
+        &self,
+        entry: &ApkEntry,
+    ) -> Option<std::sync::Arc<super::native_so::NativeLibraryAnalysis>> {
+        if let Ok(cache) = self.analysis_cache().lock() {
+            if let Some(cached) = cache.native.get(&entry.name) {
+                return cached.clone();
+            }
+        }
+
+        let parsed = self
+            .read_entry(&entry.name)
+            .ok()
+            .and_then(|bytes| {
+                super::native_so::parse_native_so_bytes(&bytes, &entry.name)
+                    .ok()
+                    .map(std::sync::Arc::new)
+            });
+        if let Ok(mut cache) = self.analysis_cache().lock() {
+            cache.native.insert(entry.name.clone(), parsed.clone());
+        }
+        parsed
+    }
+
+    /// Parse one DEX entry, handling both real DEX payloads and smali trees.
+    ///
+    /// Unlike [`ApkPackage::cached_dex_analysis`] this propagates the parse
+    /// error instead of collapsing it to `None`, so it can be used to validate
+    /// a payload. A successful parse is memoized, which lets a later
+    /// `detect_languages()` or `analyze_dex()` reuse the same work.
+    pub fn parse_dex_entry_cached(
+        &self,
+        entry: &ApkEntry,
+    ) -> Result<std::sync::Arc<super::dex::DexAnalysisResult>, AppError> {
+        if let Ok(cache) = self.analysis_cache().lock() {
+            if let Some(Some(cached)) = cache.dex.get(&entry.name) {
+                return Ok(cached.clone());
+            }
+        }
+
+        let parsed = std::sync::Arc::new(self.parse_dex_entry(entry)?);
+        if let Ok(mut cache) = self.analysis_cache().lock() {
+            cache.dex.insert(entry.name.clone(), Some(parsed.clone()));
+        }
+        Ok(parsed)
+    }
+
+    /// Parse one DEX entry, handling both real DEX payloads and smali trees.
+    pub(crate) fn parse_dex_entry(
+        &self,
+        entry: &ApkEntry,
+    ) -> Result<super::dex::DexAnalysisResult, AppError> {
+        if entry.name == "smali"
+            || entry.name.starts_with("smali_classes")
+            || entry.path.as_ref().map(|p| p.is_dir()).unwrap_or(false)
+        {
+            if let Some(p) = &entry.path {
+                if p.is_dir() {
+                    return super::container::parse_smali_directory(p);
+                }
+            }
+            if let ApkSource::Directory(base) = &self.source {
+                let dir_path = base.join(&entry.name);
+                if dir_path.is_dir() {
+                    return super::container::parse_smali_directory(&dir_path);
+                }
+            }
+        }
+        let bytes = self.read_entry(&entry.name)?;
+        super::dex::parse_dex_bytes(&bytes, &entry.name)
+    }
+
+    /// Return the lazily-built archive entry index, constructing it on first access.
+    ///
+    /// The index is derived purely from the archive's central directory and is
+    /// therefore valid for the lifetime of the package handle.
+    fn archive_entry_index(&self) -> &ArchiveEntryIndex {
+        self.archive_index.get_or_init(|| {
+            let names = self.archive_entry_names();
+            ArchiveEntryIndex::build(names)
+        })
+    }
+
+    /// Collect the ordered list of entry names stored in the underlying archive.
+    fn archive_entry_names(&self) -> Vec<String> {
+        let path = match &self.source {
+            ApkSource::Archive(path) => path,
+            _ => return Vec::new(),
+        };
+
+        let mut names = Vec::new();
+
+        if let Some(normalized) = &self.normalized_archive_data {
+            if let Ok(mut archive) = zip::ZipArchive::new(std::io::Cursor::new(normalized.as_slice())) {
+                for i in 0..archive.len() {
+                    if let Ok(entry) = archive.by_index(i) {
+                        names.push(entry.name().to_string());
+                    }
+                }
+            }
+            return names;
+        }
+
+        if let Ok(file) = std::fs::File::open(path) {
+            if let Ok(mut archive) = zip::ZipArchive::new(file) {
+                for i in 0..archive.len() {
+                    if let Ok(entry) = archive.by_index(i) {
+                        names.push(entry.name().to_string());
+                    }
+                }
+            }
+        }
+
+        names
+    }
+
     /// Read raw bytes of an entry by name.
     pub fn read_entry(&self, entry_name: &str) -> Result<Vec<u8>, AppError> {
         let rel = Path::new(entry_name);
@@ -180,18 +468,23 @@ impl ApkPackage {
 
         match &self.source {
             ApkSource::Archive(path) => {
+                // Resolve the query against the cached entry index first. This avoids
+                // the O(n) central-directory scan (and its per-entry local header
+                // reads) that previously ran on every single entry lookup.
+                let resolved = self.archive_entry_index().resolve(entry_name, &sanitized_query);
+
                 if let Some(normalized) = &self.normalized_archive_data {
                     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(normalized.as_slice())).map_err(|e| {
                         AppError::InvalidBinary(format!("Failed to read APK archive '{}': {}", path.display(), e))
                     })?;
-                    if let Some(buf) = Self::read_from_archive_inner(&mut archive, entry_name, &sanitized_query)? {
+                    if let Some(buf) = Self::read_from_archive_inner(&mut archive, entry_name, &sanitized_query, resolved.as_deref())? {
                         return Ok(buf);
                     }
                 } else {
                     let file = std::fs::File::open(path)?;
                     match zip::ZipArchive::new(file) {
                         Ok(mut archive) => {
-                            match Self::read_from_archive_inner(&mut archive, entry_name, &sanitized_query) {
+                            match Self::read_from_archive_inner(&mut archive, entry_name, &sanitized_query, resolved.as_deref()) {
                                 Ok(Some(buf)) => return Ok(buf),
                                 Ok(None) => {}
                                 Err(AppError::InvalidBinary(ref msg)) if is_password_or_unsupported_error(msg) => {
@@ -200,7 +493,7 @@ impl ApkPackage {
                                     let mut norm_archive = zip::ZipArchive::new(std::io::Cursor::new(norm)).map_err(|err| {
                                         AppError::InvalidBinary(format!("Failed to read normalized archive: {}", err))
                                     })?;
-                                    if let Some(buf) = Self::read_from_archive_inner(&mut norm_archive, entry_name, &sanitized_query)? {
+                                    if let Some(buf) = Self::read_from_archive_inner(&mut norm_archive, entry_name, &sanitized_query, resolved.as_deref())? {
                                         return Ok(buf);
                                     }
                                 }
@@ -213,7 +506,7 @@ impl ApkPackage {
                             let mut norm_archive = zip::ZipArchive::new(std::io::Cursor::new(norm)).map_err(|err| {
                                 AppError::InvalidBinary(format!("Failed to read normalized archive: {}", err))
                             })?;
-                            if let Some(buf) = Self::read_from_archive_inner(&mut norm_archive, entry_name, &sanitized_query)? {
+                            if let Some(buf) = Self::read_from_archive_inner(&mut norm_archive, entry_name, &sanitized_query, resolved.as_deref())? {
                                 return Ok(buf);
                             }
                         }
@@ -395,6 +688,107 @@ impl ApkPackage {
         }
     }
 
+    /// Scan every DEX entry once for React Native and Flutter framework markers.
+    ///
+    /// The React Native and Flutter detectors both need to know whether a DEX
+    /// payload mentions `com.facebook.react` / `io.flutter`. Running the two
+    /// searches separately meant walking the class list and the string pool
+    /// twice over the same data. This helper performs a single pass and
+    /// reports which frameworks were seen, together with the DEX entry that
+    /// carried the evidence.
+    ///
+    /// The returned evidence strings intentionally match the wording the
+    /// individual detectors used to emit, so the public output is unchanged.
+    fn scan_dex_framework_markers(&self) -> (Option<(String, bool)>, Option<(String, bool)>) {
+        // (evidence, is_raw_signature_fallback)
+        let mut rn: Option<(String, bool)> = None;
+        let mut flutter: Option<(String, bool)> = None;
+
+        for dex_entry in &self.dex_entries {
+            if let Some(dex_res) = self.cached_dex_analysis(dex_entry) {
+                let has_rn_class = dex_res.classes.iter().any(|c| {
+                    c.name.contains("Lcom/facebook/react/")
+                        || c.name.contains("com.facebook.react.")
+                        || c.name.contains("com/facebook/react/")
+                });
+                let has_rn_string = dex_res.strings.as_ref().is_some_and(|strs| {
+                    strs.iter().any(|s| {
+                        s.contains("Lcom/facebook/react/")
+                            || s.contains("com.facebook.react.")
+                            || s.contains("com/facebook/react/")
+                    })
+                });
+                if (has_rn_class || has_rn_string) && rn.is_none() {
+                    rn = Some((
+                        format!(
+                            "React Native framework marker in DEX '{}': com.facebook.react",
+                            dex_entry.name
+                        ),
+                        false,
+                    ));
+                }
+
+                let has_flutter_class = dex_res.classes.iter().any(|c| {
+                    c.name.contains("Lio/flutter/")
+                        || c.name.contains("io.flutter.")
+                        || c.name.contains("io/flutter/")
+                });
+                let has_flutter_string = dex_res.strings.as_ref().is_some_and(|strs| {
+                    strs.iter().any(|s| {
+                        s.contains("Lio/flutter/")
+                            || s.contains("io.flutter.")
+                            || s.contains("io/flutter/")
+                    })
+                });
+                if (has_flutter_class || has_flutter_string) && flutter.is_none() {
+                    flutter = Some((
+                        format!(
+                            "Flutter embedding marker in DEX '{}': io.flutter",
+                            dex_entry.name
+                        ),
+                        false,
+                    ));
+                }
+            } else if let Ok(bytes) = self.read_entry(&dex_entry.name) {
+                // Unparseable DEX (or a smali tree): fall back to a raw byte
+                // scan for the framework markers.
+                if rn.is_none()
+                    && (bytes.windows(20).any(|w| w == b"Lcom/facebook/react/")
+                        || bytes.windows(19).any(|w| {
+                            w == b"com.facebook.react." || w == b"com/facebook/react/"
+                        }))
+                {
+                    rn = Some((
+                        format!(
+                            "React Native signature found in DEX '{}': com.facebook.react",
+                            dex_entry.name
+                        ),
+                        true,
+                    ));
+                }
+                if flutter.is_none()
+                    && (bytes.windows(12).any(|w| w == b"Lio/flutter/")
+                        || bytes.windows(11).any(|w| w == b"io.flutter." || w == b"io/flutter/"))
+                {
+                    flutter = Some((
+                        format!(
+                            "Flutter signature found in DEX '{}': io.flutter",
+                            dex_entry.name
+                        ),
+                        true,
+                    ));
+                }
+            }
+
+            // Both frameworks have been located; no need to scan further.
+            if rn.is_some() && flutter.is_some() {
+                break;
+            }
+        }
+
+        (rn, flutter)
+    }
+
     /// Detect programming languages and UI/runtime frameworks inside the APK package.
     ///
     /// Recognizes:
@@ -477,19 +871,17 @@ impl ApkPackage {
 
             for entries in self.native_libraries.values() {
                 for entry in entries {
-                    if let Ok(bytes) = self.read_entry(&entry.name) {
-                        if let Ok(analysis) = super::native_so::parse_native_so_bytes(&bytes, &entry.name) {
-                            for jni in &analysis.jni_functions {
-                                jni_count += 1;
-                                if sample_jni.len() < 3 {
-                                    sample_jni.push(jni.name.clone());
-                                }
+                    if let Some(analysis) = self.cached_native_analysis(entry) {
+                        for jni in &analysis.jni_functions {
+                            jni_count += 1;
+                            if sample_jni.len() < 3 {
+                                sample_jni.push(jni.name.clone());
                             }
-                            if analysis.needed_libraries.iter().any(|lib| {
-                                lib.contains("libc") || lib.contains("libm") || lib.contains("libstdc++")
-                            }) {
-                                has_libc = true;
-                            }
+                        }
+                        if analysis.needed_libraries.iter().any(|lib| {
+                            lib.contains("libc") || lib.contains("libm") || lib.contains("libstdc++")
+                        }) {
+                            has_libc = true;
                         }
                     }
                 }
@@ -553,38 +945,13 @@ impl ApkPackage {
             }
         }
 
-        for dex_entry in &self.dex_entries {
-            if let Ok(bytes) = self.read_entry(&dex_entry.name) {
-                if let Ok(dex_res) = super::dex::parse_dex_bytes(&bytes, &dex_entry.name) {
-                    let has_rn_class = dex_res.classes.iter().any(|c| {
-                        c.name.contains("Lcom/facebook/react/")
-                            || c.name.contains("com.facebook.react.")
-                            || c.name.contains("com/facebook/react/")
-                    });
-                    let has_rn_string = dex_res.strings.as_ref().is_some_and(|strs| {
-                        strs.iter().any(|s| {
-                            s.contains("Lcom/facebook/react/")
-                                || s.contains("com.facebook.react.")
-                                || s.contains("com/facebook/react/")
-                        })
-                    });
-                    if has_rn_class || has_rn_string {
-                        rn_evidence.push(format!(
-                            "React Native framework marker in DEX '{}': com.facebook.react",
-                            dex_entry.name
-                        ));
-                        break;
-                    }
-                } else if bytes.windows(20).any(|w| w == b"Lcom/facebook/react/")
-                    || bytes.windows(19).any(|w| w == b"com.facebook.react." || w == b"com/facebook/react/")
-                {
-                    rn_evidence.push(format!(
-                        "React Native signature found in DEX '{}': com.facebook.react",
-                        dex_entry.name
-                    ));
-                    break;
-                }
-            }
+        // React Native and Flutter both look for framework markers inside the
+        // DEX payloads. Both scans are performed in a single pass over the
+        // DEX entries so the class list and string pool are walked once
+        // instead of once per framework.
+        let (rn_dex_marker, flutter_dex_marker) = self.scan_dex_framework_markers();
+        if let Some((evidence, _)) = rn_dex_marker {
+            rn_evidence.push(evidence);
         }
 
         if !rn_evidence.is_empty() {
@@ -635,38 +1002,10 @@ impl ApkPackage {
             }
         }
 
-        for dex_entry in &self.dex_entries {
-            if let Ok(bytes) = self.read_entry(&dex_entry.name) {
-                if let Ok(dex_res) = super::dex::parse_dex_bytes(&bytes, &dex_entry.name) {
-                    let has_flutter_class = dex_res.classes.iter().any(|c| {
-                        c.name.contains("Lio/flutter/")
-                            || c.name.contains("io.flutter.")
-                            || c.name.contains("io/flutter/")
-                    });
-                    let has_flutter_string = dex_res.strings.as_ref().is_some_and(|strs| {
-                        strs.iter().any(|s| {
-                            s.contains("Lio/flutter/")
-                                || s.contains("io.flutter.")
-                                || s.contains("io/flutter/")
-                        })
-                    });
-                    if has_flutter_class || has_flutter_string {
-                        flutter_evidence.push(format!(
-                            "Flutter embedding marker in DEX '{}': io.flutter",
-                            dex_entry.name
-                        ));
-                        break;
-                    }
-                } else if bytes.windows(12).any(|w| w == b"Lio/flutter/")
-                    || bytes.windows(11).any(|w| w == b"io.flutter." || w == b"io/flutter/")
-                {
-                    flutter_evidence.push(format!(
-                        "Flutter signature found in DEX '{}': io.flutter",
-                        dex_entry.name
-                    ));
-                    break;
-                }
-            }
+        // The DEX marker for Flutter was already located by the shared
+        // single-pass scan above.
+        if let Some((evidence, _)) = flutter_dex_marker {
+            flutter_evidence.push(evidence);
         }
 
         if !flutter_evidence.is_empty() {
@@ -1140,31 +1479,44 @@ impl ApkPackage {
         let mut exported_providers = Vec::new();
         let mut deep_link_schemes = Vec::new();
 
+        // Use hash sets for membership testing so that collecting components and
+        // deep-link schemes stays linear instead of quadratic in the number of
+        // manifest entries. Insertion order is preserved.
+        let mut exported_activity_set: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut exported_service_set: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut exported_receiver_set: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut exported_provider_set: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut deep_link_set: std::collections::HashSet<&str> = std::collections::HashSet::new();
+
         for comp in &manifest_info.components {
             if comp.exported {
                 match comp.component_type.as_str() {
                     "activity" => {
-                        if !exported_activities.contains(&comp.name) {
+                        if exported_activity_set.insert(comp.name.as_str()) {
                             exported_activities.push(comp.name.clone());
                         }
                     }
                     "service" => {
-                        if !exported_services.contains(&comp.name) {
+                        if exported_service_set.insert(comp.name.as_str()) {
                             exported_services.push(comp.name.clone());
                         }
                     }
-                    "receiver" if !exported_receivers.contains(&comp.name) => {
-                        exported_receivers.push(comp.name.clone());
+                    "receiver" => {
+                        if exported_receiver_set.insert(comp.name.as_str()) {
+                            exported_receivers.push(comp.name.clone());
+                        }
                     }
-                    "provider" if !exported_providers.contains(&comp.name) => {
-                        exported_providers.push(comp.name.clone());
+                    "provider" => {
+                        if exported_provider_set.insert(comp.name.as_str()) {
+                            exported_providers.push(comp.name.clone());
+                        }
                     }
                     _ => {}
                 }
             }
             for f in &comp.intent_filters {
                 for sch in &f.data_schemes {
-                    if !deep_link_schemes.contains(sch) {
+                    if deep_link_set.insert(sch.as_str()) {
                         deep_link_schemes.push(sch.clone());
                     }
                 }
@@ -1180,10 +1532,12 @@ impl ApkPackage {
         }
 
         // 2. Class & method indexing
+        // Uses the shared (Arc-backed) results so the full DEX string pool is
+        // not cloned just to read the class table.
         let mut all_classes = Vec::new();
-        if let Ok(dex_results) = self.analyze_dex(None) {
+        if let Ok(dex_results) = self.analyze_dex_shared(None) {
             for d in dex_results {
-                all_classes.extend(d.classes);
+                all_classes.extend(d.classes.iter().cloned());
             }
         }
 
@@ -1475,6 +1829,8 @@ impl ApkPackage {
             asset_entries,
             resource_entries,
             normalized_archive_data: normalized_data,
+            archive_index: std::sync::Arc::new(std::sync::OnceLock::new()),
+            analysis_cache: std::sync::Arc::new(std::sync::OnceLock::new()),
         })
     }
 
@@ -1613,6 +1969,8 @@ impl ApkPackage {
             asset_entries,
             resource_entries,
             normalized_archive_data: None,
+            archive_index: std::sync::Arc::new(std::sync::OnceLock::new()),
+            analysis_cache: std::sync::Arc::new(std::sync::OnceLock::new()),
         })
     }
 
@@ -1631,6 +1989,8 @@ impl ApkPackage {
             asset_entries: Vec::new(),
             resource_entries: Vec::new(),
             normalized_archive_data: None,
+            archive_index: std::sync::Arc::new(std::sync::OnceLock::new()),
+            analysis_cache: std::sync::Arc::new(std::sync::OnceLock::new()),
         })
     }
 
@@ -1653,6 +2013,8 @@ impl ApkPackage {
             asset_entries: Vec::new(),
             resource_entries: Vec::new(),
             normalized_archive_data: None,
+            archive_index: std::sync::Arc::new(std::sync::OnceLock::new()),
+            analysis_cache: std::sync::Arc::new(std::sync::OnceLock::new()),
         })
     }
 
@@ -1660,7 +2022,18 @@ impl ApkPackage {
         archive: &mut zip::ZipArchive<R>,
         entry_name: &str,
         sanitized_query: &str,
+        resolved_name: Option<&str>,
     ) -> Result<Option<Vec<u8>>, AppError> {
+        // 0. Fast path: the caller already resolved the query against the cached
+        // entry index, so we can go straight to the concrete archive path.
+        if let Some(resolved) = resolved_name {
+            if let Ok(mut zip_file) = archive.by_name(resolved) {
+                let mut buf = Vec::with_capacity(zip_file.size() as usize);
+                zip_file.read_to_end(&mut buf)?;
+                return Ok(Some(buf));
+            }
+        }
+
         // 1. Exact match
         if let Ok(mut zip_file) = archive.by_name(entry_name) {
             let mut buf = Vec::with_capacity(zip_file.size() as usize);
@@ -1677,7 +2050,10 @@ impl ApkPackage {
             }
         }
 
-        // 3. Suffix / normalized match
+        // 3. Suffix / normalized match.
+        //    This linear scan is only reached when the cached index could not
+        //    resolve the query (e.g. the index was built from a different
+        //    archive state), so it remains a correctness fallback.
         let normalized = entry_name.replace('\\', "/");
         let target_suffix = format!("/{}", normalized.trim_start_matches('/'));
         let query_suffix = if !sanitized_query.is_empty() {

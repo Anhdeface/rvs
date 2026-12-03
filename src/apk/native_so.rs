@@ -76,8 +76,14 @@ pub struct NativeLibraryAnalysis {
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub symbols: Vec<NativeSymbol>,
     pub register_natives_detected: bool,
+    /// Cross-reference index keyed by symbol name.
+    ///
+    /// A `BTreeMap` is used so the serialized JSON has a stable, deterministic
+    /// key order. A `HashMap` would emit the keys in an arbitrary order that
+    /// changes between runs, which makes the output impossible to diff and
+    /// forces consumers to sort before comparing.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub xrefs: Option<std::collections::HashMap<String, crate::analysis::xrefs::XrefsResponse>>,
+    pub xrefs: Option<std::collections::BTreeMap<String, crate::analysis::xrefs::XrefsResponse>>,
 }
 
 /// Unmangle a static JNI symbol name conforming to the JNI naming specification.
@@ -106,34 +112,39 @@ pub fn unmangle_jni_symbol(symbol: &str) -> (Option<String>, Option<String>) {
         (stripped, None)
     };
 
-    // Helper to decode JNI escape sequences inside a token
+    // Helper to decode JNI escape sequences inside a token.
+    //
+    // Iterates over `char_indices` instead of collecting the token into a
+    // `Vec<char>` first, which avoids an extra heap allocation per segment.
     fn decode_jni_component(comp: &str) -> String {
         let mut result = String::with_capacity(comp.len());
-        let chars: Vec<char> = comp.chars().collect();
+        let bytes = comp.as_bytes();
         let mut i = 0;
-        while i < chars.len() {
-            if chars[i] == '_' && i + 1 < chars.len() {
-                match chars[i + 1] {
-                    '1' => {
+        while i < comp.len() {
+            let ch = comp[i..].chars().next().unwrap();
+            let ch_len = ch.len_utf8();
+            if ch == '_' && i + 1 < comp.len() {
+                match bytes[i + 1] {
+                    b'1' => {
                         result.push('_');
                         i += 2;
                         continue;
                     }
-                    '2' => {
+                    b'2' => {
                         result.push(';');
                         i += 2;
                         continue;
                     }
-                    '3' => {
+                    b'3' => {
                         result.push('[');
                         i += 2;
                         continue;
                     }
-                    '0' if i + 5 < chars.len() => {
-                        let hex_str: String = chars[i + 2..i + 6].iter().collect();
-                        if let Ok(code) = u32::from_str_radix(&hex_str, 16) {
-                            if let Some(ch) = char::from_u32(code) {
-                                result.push(ch);
+                    b'0' if i + 5 < comp.len() => {
+                        let hex_str = &comp[i + 2..i + 6];
+                        if let Ok(code) = u32::from_str_radix(hex_str, 16) {
+                            if let Some(decoded) = char::from_u32(code) {
+                                result.push(decoded);
                                 i += 6;
                                 continue;
                             }
@@ -142,38 +153,38 @@ pub fn unmangle_jni_symbol(symbol: &str) -> (Option<String>, Option<String>) {
                     _ => {}
                 }
             }
-            result.push(chars[i]);
-            i += 1;
+            result.push(ch);
+            i += ch_len;
         }
         result
     }
 
-    // Split into class packages and method name by unescaped '_'
+    // Split into class packages and method name by unescaped '_'.
+    //
+    // Works directly over the source string with `char_indices` to avoid
+    // materializing a `Vec<char>` of the whole symbol.
     let mut segments = Vec::new();
     let mut current_seg = String::new();
-    let chars: Vec<char> = ident_part.chars().collect();
+    let bytes = ident_part.as_bytes();
     let mut i = 0;
 
-    while i < chars.len() {
-        if chars[i] == '_' {
+    while i < ident_part.len() {
+        let ch = ident_part[i..].chars().next().unwrap();
+        let ch_len = ch.len_utf8();
+
+        if ch == '_' {
             // Check if this is an escaped sequence: _1, _2, _3, or _0xxxx
-            if i + 1 < chars.len()
-                && (chars[i + 1] == '1'
-                    || chars[i + 1] == '2'
-                    || chars[i + 1] == '3'
-                    || (chars[i + 1] == '0' && i + 5 < chars.len()))
+            if i + 1 < ident_part.len()
+                && (bytes[i + 1] == b'1'
+                    || bytes[i + 1] == b'2'
+                    || bytes[i + 1] == b'3'
+                    || (bytes[i + 1] == b'0' && i + 5 < ident_part.len()))
             {
-                current_seg.push(chars[i]);
-                current_seg.push(chars[i + 1]);
-                if chars[i + 1] == '0' {
-                    current_seg.push(chars[i + 2]);
-                    current_seg.push(chars[i + 3]);
-                    current_seg.push(chars[i + 4]);
-                    current_seg.push(chars[i + 5]);
-                    i += 6;
-                } else {
-                    i += 2;
-                }
+                // Copy the escape sequence verbatim into the current segment;
+                // `decode_jni_component` resolves it later.
+                let seq_len = if bytes[i + 1] == b'0' { 6 } else { 2 };
+                current_seg.push_str(&ident_part[i..i + seq_len]);
+                i += seq_len;
             } else {
                 // Unescaped '_' serves as package/class/method delimiter
                 segments.push(decode_jni_component(&current_seg));
@@ -181,8 +192,8 @@ pub fn unmangle_jni_symbol(symbol: &str) -> (Option<String>, Option<String>) {
                 i += 1;
             }
         } else {
-            current_seg.push(chars[i]);
-            i += 1;
+            current_seg.push(ch);
+            i += ch_len;
         }
     }
 
@@ -309,20 +320,31 @@ pub fn parse_native_so_bytes(bytes: &[u8], file_name: &str) -> Result<NativeLibr
             exported_set.insert(trimmed.to_string());
         }
 
-        if (trimmed.starts_with("Java_") || trimmed.starts_with("_Java_"))
-            && !seen_jni.contains(trimmed)
-        {
-            seen_jni.insert(trimmed.to_string());
-            let (demangled_class, demangled_method) = unmangle_jni_symbol(trimmed);
-            jni_functions.push(JniFunction {
-                name: trimmed.to_string(),
-                demangled_class,
-                demangled_method,
-                address: sym.st_value,
-                size: sym.st_size,
-                is_exported: !is_import,
-                xrefs: None,
-            });
+        // Unmangle at most once per symbol and reuse the result for both the
+        // JNI export list and the demangled symbol table. Unmangling allocates
+        // several `String`s and `Vec<char>`s, so doing it twice per symbol was
+        // a significant cost on large shared objects.
+        let looks_like_jni = trimmed.starts_with("Java_") || trimmed.starts_with("_Java_");
+        let is_new_jni = looks_like_jni && seen_jni.insert(trimmed.to_string());
+
+        let unmangled = if is_new_jni || !is_internal {
+            Some(unmangle_jni_symbol(trimmed))
+        } else {
+            None
+        };
+
+        if is_new_jni {
+            if let Some((demangled_class, demangled_method)) = unmangled.clone() {
+                jni_functions.push(JniFunction {
+                    name: trimmed.to_string(),
+                    demangled_class,
+                    demangled_method,
+                    address: sym.st_value,
+                    size: sym.st_size,
+                    is_exported: !is_import,
+                    xrefs: None,
+                });
+            }
         }
 
         if !is_internal {
@@ -337,24 +359,23 @@ pub fn parse_native_so_bytes(bytes: &[u8], file_name: &str) -> Result<NativeLibr
                     goblin::elf::sym::STT_COMMON => "COMMON",
                     goblin::elf::sym::STT_TLS => "TLS",
                     _ => "OTHER",
-                }.to_string();
+                }
+                .to_string();
 
                 let binding = match goblin::elf::sym::st_bind(sym.st_info) {
                     goblin::elf::sym::STB_LOCAL => "LOCAL",
                     goblin::elf::sym::STB_GLOBAL => "GLOBAL",
                     goblin::elf::sym::STB_WEAK => "WEAK",
                     _ => "OTHER",
-                }.to_string();
+                }
+                .to_string();
 
-                let demangled_name = {
-                    let (cls, meth) = unmangle_jni_symbol(trimmed);
-                    match (cls, meth) {
-                        (Some(c), Some(m)) => Some(format!("{c}.{m}")),
-                        (None, Some(m)) => Some(m),
-                        (Some(c), None) => Some(c),
-                        (None, None) => None,
-                    }
-                };
+                let demangled_name = unmangled.and_then(|(cls, meth)| match (cls, meth) {
+                    (Some(c), Some(m)) => Some(format!("{c}.{m}")),
+                    (None, Some(m)) => Some(m),
+                    (Some(c), None) => Some(c),
+                    (None, None) => None,
+                });
 
                 symbols.push(NativeSymbol {
                     name: trimmed.to_string(),
@@ -425,6 +446,36 @@ pub fn analyze_jni_xrefs(
     crate::analysis::xrefs::analyze_xrefs(
         &driver,
         jni_symbol,
+        crate::analysis::xrefs::XrefDirection::All,
+        None,
+    )
+}
+
+/// Analyze cross-references for several JNI symbols within a single shared
+/// radare2 session.
+///
+/// Creating an [`crate::r2::R2Driver`] per symbol spawns a separate radare2
+/// process for every entry, which is extremely slow for packages exposing many
+/// JNI exports. This helper opens the target once and reuses the session for
+/// every requested symbol.
+///
+/// Symbols that fail to analyze are simply omitted from the result map, which
+/// mirrors the per-symbol error handling of [`analyze_jni_xrefs`].
+pub fn analyze_jni_xrefs_batch(
+    so_path: &Path,
+    jni_symbols: &[String],
+) -> Result<std::collections::BTreeMap<String, crate::analysis::xrefs::XrefsResponse>, AppError> {
+    if !so_path.exists() {
+        return Err(AppError::FileNotFound(so_path.display().to_string()));
+    }
+    if jni_symbols.is_empty() {
+        return Ok(std::collections::BTreeMap::new());
+    }
+
+    let driver = crate::r2::R2Driver::new(so_path, None, None, true)?;
+    crate::analysis::xrefs::analyze_xrefs_batch(
+        &driver,
+        jni_symbols,
         crate::analysis::xrefs::XrefDirection::All,
         None,
     )
@@ -694,8 +745,17 @@ impl ApkPackage {
         let mut results = Vec::new();
         for entries in self.native_libraries.values() {
             for entry in entries {
-                let bytes = self.read_entry(&entry.name)?;
-                let analysis = parse_native_so_bytes(&bytes, &entry.name)?;
+                // Reuse the memoized ELF parse when available. The memoized
+                // value is shared behind an `Arc`; the public API still hands
+                // back an owned result, so the clone happens once here rather
+                // than on every internal cache lookup.
+                let analysis = match self.cached_native_analysis(entry) {
+                    Some(analysis) => (*analysis).clone(),
+                    None => {
+                        let bytes = self.read_entry(&entry.name)?;
+                        parse_native_so_bytes(&bytes, &entry.name)?
+                    }
+                };
                 results.push(analysis);
             }
         }
@@ -796,6 +856,48 @@ mod tests {
         let (cls, meth) = unmangle_jni_symbol("helper_add");
         assert!(cls.is_none());
         assert!(meth.is_none());
+    }
+
+    #[test]
+    fn test_unmangle_jni_escape_sequences() {
+        // `_1` -> `_`, `_2` -> `;`, `_3` -> `[`
+        let (cls, meth) = unmangle_jni_symbol("Java_com_example_1pkg_2cls_3arr_method");
+        assert_eq!(cls.as_deref(), Some("com.example_pkg;cls[arr"));
+        assert_eq!(meth.as_deref(), Some("method"));
+
+        // `_0xxxx` unicode escape -> '$' (0x24)
+        let (cls, meth) = unmangle_jni_symbol("Java_com_example_Main_00024Inner_work");
+        assert_eq!(cls.as_deref(), Some("com.example.Main$Inner"));
+        assert_eq!(meth.as_deref(), Some("work"));
+
+        // A trailing `_0` with insufficient hex digits is not a valid escape, so
+        // the `_` acts as a plain delimiter and `0` becomes the method name.
+        let (cls, meth) = unmangle_jni_symbol("Java_com_example_0");
+        assert_eq!(cls.as_deref(), Some("com.example"));
+        assert_eq!(meth.as_deref(), Some("0"));
+    }
+
+    #[test]
+    fn test_unmangle_jni_multibyte_class_names() {
+        // Non-ASCII class names must survive the byte-indexed scan without
+        // panicking on a char boundary.
+        let (cls, meth) = unmangle_jni_symbol("Java_com_éxample_App_do_1thing");
+        assert_eq!(cls.as_deref(), Some("com.éxample.App"));
+        assert_eq!(meth.as_deref(), Some("do_thing"));
+    }
+
+    #[test]
+    fn test_unmangle_jni_edge_cases() {
+        // Empty remainder
+        assert_eq!(unmangle_jni_symbol("Java_"), (None, None));
+        // Leading underscore variant
+        let (cls, meth) = unmangle_jni_symbol("_Java_com_example_Method");
+        assert_eq!(cls.as_deref(), Some("com.example"));
+        assert_eq!(meth.as_deref(), Some("Method"));
+        // Single segment: treated as a method with no class
+        let (cls, meth) = unmangle_jni_symbol("Java_standalone");
+        assert_eq!(cls.as_deref(), None);
+        assert_eq!(meth.as_deref(), Some("standalone"));
     }
 
     #[test]

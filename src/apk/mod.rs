@@ -39,7 +39,7 @@ pub use dalvik::{
     DexResolver,
 };
 pub use native_so::{
-    analyze_jni_xrefs, correlate_jni_methods, cross_reference_classes,
+    analyze_jni_xrefs, analyze_jni_xrefs_batch, correlate_jni_methods, cross_reference_classes,
     cross_reference_jni_methods, parse_native_so_bytes, unmangle_jni_symbol,
     JniFunction, JniMethodCrossReference, NativeLibraryAnalysis,
 };

@@ -60,6 +60,40 @@ pub fn is_combining_mark(c: char) -> bool {
     )
 }
 
+/// Returns true when a string requires no sanitization at all.
+///
+/// A string is "clean" when every character is a printable, non-control,
+/// non-combining character that is not a BiDi format control. Such strings are
+/// returned unchanged by [`sanitize_identifier`], so the expensive state
+/// machine can be skipped entirely.
+#[inline]
+fn is_sanitizer_clean(input: &str) -> bool {
+    input.chars().all(|c| {
+        // Fast ASCII path: printable ASCII (0x20..=0x7E) is always clean.
+        if c.is_ascii() {
+            return c >= ' ' && c != '\x7f';
+        }
+        // Reject C0/C1 control characters (excluding the plain space handled above).
+        let cp = c as u32;
+        if cp < 0x20 || (0x80..=0x9f).contains(&cp) || cp == 0x7f {
+            return false;
+        }
+        // Reject BiDi format controls.
+        if is_bidi_control(c) {
+            return false;
+        }
+        // Reject combining marks (they are subject to the Zalgo clamp).
+        if is_combining_mark(c) {
+            return false;
+        }
+        // Reject the remaining non-ASCII whitespace that gets rewritten to a space.
+        if c.is_whitespace() {
+            return false;
+        }
+        true
+    })
+}
+
 /// Sanitizes user-facing and external identifiers (package names, resource names, error messages).
 ///
 /// 1. Strips ANSI escape sequences: CSI (`\x1b[...]`), OSC (`\x1b]...`), DCS (`\x1bP...`, `\x1b P...`),
@@ -72,6 +106,14 @@ pub fn is_combining_mark(c: char) -> bool {
 /// 4. Replaces carriage returns (`\r\n` or `\r`), newlines (`\n`), and tabs (`\t`) with a single space `' '`
 ///    to eliminate CRLF log injection, while stripping all other C0 controls and C1 controls (`U+0080`..=`U+009F`).
 pub fn sanitize_identifier(input: &str) -> String {
+    // Fast path: the vast majority of identifiers in real APKs contain no
+    // escape sequences, BiDi controls, combining marks, or control characters.
+    // Detecting that up front avoids both the per-character state machine and
+    // the output `String` allocation for the common case.
+    if is_sanitizer_clean(input) {
+        return input.to_string();
+    }
+
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
     let mut has_base = false;
@@ -459,6 +501,221 @@ pub fn sanitize_archive_entry_path(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Reference implementation of the sanitizer state machine, used to prove
+    /// that the fast path is behaviourally identical to the slow path.
+    fn sanitize_identifier_reference(input: &str) -> String {
+        let mut out = String::with_capacity(input.len());
+        let mut chars = input.chars().peekable();
+        let mut has_base = false;
+        let mut combining_count = 0usize;
+
+        while let Some(c) = chars.next() {
+            if c == '\x1b' {
+                match chars.peek() {
+                    Some(&'[') => {
+                        chars.next();
+                        while let Some(&ch) = chars.peek() {
+                            chars.next();
+                            if (ch as u32) >= 0x40 && (ch as u32) <= 0x7e {
+                                break;
+                            }
+                        }
+                    }
+                    Some(&']') => {
+                        chars.next();
+                        while let Some(ch) = chars.next() {
+                            if ch == '\x07' {
+                                break;
+                            }
+                            if ch == '\x1b' {
+                                if chars.peek() == Some(&'\\') {
+                                    chars.next();
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    Some(&'P') => {
+                        chars.next();
+                        while let Some(ch) = chars.next() {
+                            if ch == '\x07' {
+                                break;
+                            }
+                            if ch == '\x1b' {
+                                if chars.peek() == Some(&'\\') {
+                                    chars.next();
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    Some(&' ') => {
+                        chars.next();
+                        if chars.peek() == Some(&'P') {
+                            chars.next();
+                            while let Some(ch) = chars.next() {
+                                if ch == '\x07' {
+                                    break;
+                                }
+                                if ch == '\x1b' {
+                                    if chars.peek() == Some(&'\\') {
+                                        chars.next();
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Some(&'(') | Some(&')') | Some(&'*') | Some(&'+') => {
+                        chars.next();
+                        chars.next();
+                    }
+                    Some(&ch) if (ch as u32) >= 0x20 && (ch as u32) <= 0x7e => {
+                        chars.next();
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+
+            if is_bidi_control(c) {
+                continue;
+            }
+
+            if is_combining_mark(c) {
+                if has_base && combining_count < 2 {
+                    combining_count += 1;
+                    out.push(c);
+                }
+                continue;
+            }
+
+            if c == '\r' {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push(' ');
+                has_base = false;
+                combining_count = 0;
+                continue;
+            }
+
+            if c == '\n' || c == '\t' {
+                out.push(' ');
+                has_base = false;
+                combining_count = 0;
+                continue;
+            }
+
+            if (c as u32) < 0x20 || c == '\x7f' {
+                continue;
+            }
+
+            if (c as u32) >= 0x80 && (c as u32) <= 0x9f {
+                continue;
+            }
+
+            if c == ' ' {
+                out.push(' ');
+                has_base = false;
+                combining_count = 0;
+                continue;
+            }
+
+            has_base = true;
+            combining_count = 0;
+            out.push(c);
+        }
+
+        out
+    }
+
+    #[test]
+    fn test_sanitize_fast_path_matches_reference() {
+        // A broad corpus covering every category the sanitizer reacts to.
+        let corpus: Vec<String> = vec![
+            "".to_string(),
+            "com.example.app".to_string(),
+            "Lcom/example/MyClass;".to_string(),
+            "simple name".to_string(),
+            "tab\there".to_string(),
+            "line\nbreak".to_string(),
+            "cr\rhere".to_string(),
+            "crlf\r\nhere".to_string(),
+            "null\x00byte".to_string(),
+            "bell\x07here".to_string(),
+            "del\x7fchar".to_string(),
+            "\x1b[31mred\x1b[0m".to_string(),
+            "\x1b[1;32;40mx\x1b[0m".to_string(),
+            "\x1b]0;title\x07body".to_string(),
+            "\x1b]8;;http://evil\x07link\x1b]8;;\x07".to_string(),
+            "\x1bPqdata\x1b\\body".to_string(),
+            "\x1b Pcmd\x1b\\body".to_string(),
+            "\x1b(Bcharset".to_string(),
+            "\x1b".to_string(),
+            "\x1b[".to_string(),
+            "\x1b]".to_string(),
+            "rlo\u{202E}text".to_string(),
+            "lro\u{202D}text\u{202C}".to_string(),
+            "\u{202A}embed\u{202B}\u{202C}".to_string(),
+            "\u{2066}iso\u{2069}".to_string(),
+            "mark\u{200E}mid\u{200F}\u{061C}".to_string(),
+            "e\u{0301}cole".to_string(),
+            "a\u{0300}\u{0301}\u{0302}\u{0303}\u{0304}".to_string(),
+            "\u{0300}\u{0301}leading".to_string(),
+            "\u{0300}\u{0301}".to_string(),
+            "c1\u{0080}\u{009F}test".to_string(),
+            "nbsp\u{00A0}here".to_string(),
+            "line\u{2028}sep".to_string(),
+            "emoji\u{1F600}ok".to_string(),
+            "combining\u{20D0}\u{20E1}".to_string(),
+            "full\u{FF01}width".to_string(),
+        ];
+
+        for input in corpus {
+            assert_eq!(
+                sanitize_identifier(&input),
+                sanitize_identifier_reference(&input),
+                "fast path diverged from reference for input {:?}",
+                input
+            );
+        }
+    }
+
+    #[test]
+    fn test_sanitize_fast_path_preserves_clean_strings() {
+        // Clean inputs must round-trip byte-for-byte.
+        for input in [
+            "com.example.app",
+            "Lcom/example/MyClass;",
+            "android.permission.INTERNET",
+            "simple-name-123",
+            "MainActivity_v2",
+        ] {
+            assert_eq!(sanitize_identifier(input), input);
+            assert!(is_sanitizer_clean(input));
+        }
+    }
+
+    #[test]
+    fn test_sanitize_fast_path_flags_dirty_strings() {
+        for input in [
+            "tab\there",
+            "line\nbreak",
+            "\x1b[31mred\x1b[0m",
+            "rlo\u{202E}text",
+            "e\u{0301}cole",
+            "null\x00byte",
+            "nbsp\u{00A0}here",
+        ] {
+            assert!(
+                !is_sanitizer_clean(input),
+                "expected {:?} to be flagged as needing sanitization",
+                input
+            );
+        }
+    }
 
     // =========================================================================
     // 1. sanitize_identifier Unit Tests (13 tests)

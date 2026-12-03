@@ -1012,8 +1012,10 @@ fn handle_apk_command(
             // Standalone validation
             if let ApkSource::Standalone(_) = &pkg.source {
                 if !pkg.dex_entries.is_empty() {
-                    let bytes = pkg.read_entry(&pkg.dex_entries[0].name)?;
-                    apk::parse_dex_bytes(&bytes, &pkg.dex_entries[0].name)?;
+                    // Use the memoizing variant so that the later
+                    // `detect_languages()` call reuses this parse instead of
+                    // parsing the very same DEX payload a second time.
+                    pkg.parse_dex_entry_cached(&pkg.dex_entries[0])?;
                 } else if !pkg.native_libraries.is_empty() {
                     let first_lib = pkg.native_libraries.values().flatten().next();
                     if let Some(entry) = first_lib {
@@ -1169,13 +1171,18 @@ fn handle_apk_command(
                 b.len() >= 4 && (&b[..4] == b"PK\x03\x04" || &b[..4] == b"PK\x05\x06")
             }).unwrap_or(false);
 
-            let mut dex_bytes_map: std::collections::HashMap<String, Vec<u8>> = std::collections::HashMap::new();
+            // Share the DEX payloads behind `Arc` so that a standalone file
+            // registered under two keys, and multi-DEX packages, do not each
+            // hold an independent copy of the same bytes.
+            let mut dex_bytes_map: std::collections::HashMap<String, std::sync::Arc<Vec<u8>>> =
+                std::collections::HashMap::new();
 
             let mut analysis_result = if !is_archive_or_dir {
                 let bytes = file_bytes.unwrap();
-                dex_bytes_map.insert(path.display().to_string(), bytes.clone());
-                dex_bytes_map.insert("classes.dex".to_string(), bytes.clone());
-                apk::parse_dex_bytes(&bytes, &path.display().to_string())?
+                let shared = std::sync::Arc::new(bytes);
+                dex_bytes_map.insert(path.display().to_string(), shared.clone());
+                dex_bytes_map.insert("classes.dex".to_string(), shared.clone());
+                apk::parse_dex_bytes(&shared, &path.display().to_string())?
             } else {
                 let pkg = ApkPackage::open(path)?;
                 if pkg.dex_entries.is_empty() {
@@ -1245,13 +1252,15 @@ fn handle_apk_command(
                         ))
                     })?;
                     let bytes = pkg.read_entry(&entry.name)?;
-                    dex_bytes_map.insert(entry.name.clone(), bytes.clone());
-                    apk::parse_dex_bytes(&bytes, &entry.name)?
+                    let shared = std::sync::Arc::new(bytes);
+                    dex_bytes_map.insert(entry.name.clone(), shared.clone());
+                    apk::parse_dex_bytes(&shared, &entry.name)?
                 } else if pkg.dex_entries.len() == 1 {
                     let entry = &pkg.dex_entries[0];
                     let bytes = pkg.read_entry(&entry.name)?;
-                    dex_bytes_map.insert(entry.name.clone(), bytes.clone());
-                    apk::parse_dex_bytes(&bytes, &entry.name)?
+                    let shared = std::sync::Arc::new(bytes);
+                    dex_bytes_map.insert(entry.name.clone(), shared.clone());
+                    apk::parse_dex_bytes(&shared, &entry.name)?
                 } else {
                     // Multi-DEX merge
                     let mut combined_classes = Vec::new();
@@ -1261,8 +1270,9 @@ fn handle_apk_command(
 
                     for entry in &pkg.dex_entries {
                         let bytes = pkg.read_entry(&entry.name)?;
-                        dex_bytes_map.insert(entry.name.clone(), bytes.clone());
-                        let r = apk::parse_dex_bytes(&bytes, &entry.name)?;
+                        let shared = std::sync::Arc::new(bytes);
+                        dex_bytes_map.insert(entry.name.clone(), shared.clone());
+                        let r = apk::parse_dex_bytes(&shared, &entry.name)?;
                         total_methods += r.methods_count;
                         total_strings += r.strings_count;
                         if let Some(strs) = r.strings {
@@ -1314,10 +1324,23 @@ fn handle_apk_command(
                 let mut all_disasm = Vec::new();
                 let mut decompiled_methods = Vec::new();
 
+                // Resolvers depend only on the DEX payload, so build one per
+                // distinct DEX file instead of one per class. Previously every
+                // class re-parsed the DEX header tables.
+                let mut resolvers: std::collections::HashMap<String, Option<apk::DexResolver<'_>>> =
+                    std::collections::HashMap::new();
+
                 'disasm_loop: for c in &mut analysis_result.classes {
                     let dex_name = c.dex_source.as_deref().unwrap_or("classes.dex");
                     let dex_bytes = dex_bytes_map.get(dex_name).or_else(|| dex_bytes_map.values().next());
-                    let resolver = dex_bytes.and_then(|b| apk::DexResolver::new(b));
+
+                    let resolver = match dex_bytes {
+                        Some(bytes) => resolvers
+                            .entry(dex_name.to_string())
+                            .or_insert_with(|| apk::DexResolver::new(bytes))
+                            .as_ref(),
+                        None => None,
+                    };
 
                     for m in &mut c.methods {
                         if methods_disassembled >= max_disasm_methods && !(*cfg || *decompile) {
@@ -1326,7 +1349,7 @@ fn handle_apk_command(
                         if let (Some(code_offset), Some(insns_size)) = (m.code_offset, m.insns_size) {
                             let instruction_addr = code_offset + 16;
                             let insts = if let Some(bytes) = dex_bytes {
-                                apk::disassemble_dalvik_instructions(bytes, instruction_addr, insns_size, resolver.as_ref())
+                                apk::disassemble_dalvik_instructions(bytes, instruction_addr, insns_size, resolver)
                             } else {
                                 Vec::new()
                             };
@@ -1352,8 +1375,11 @@ fn handle_apk_command(
                             }
 
                             if *disasm || *smali {
-                                m.disassembly = Some(insts.clone());
-                                all_disasm.extend(insts);
+                                // Store the instructions once and extend the
+                                // aggregate list from the same allocation,
+                                // avoiding a per-method deep clone.
+                                all_disasm.extend(insts.iter().cloned());
+                                m.disassembly = Some(insts);
                                 methods_disassembled += 1;
                             }
                         }
@@ -1656,22 +1682,35 @@ fn handle_apk_command(
                 analysis.symbols.retain(|s| s.name.contains(sym_filter) || s.demangled_name.as_ref().map(|d| d.contains(sym_filter)).unwrap_or(false));
             }
 
-            // Wire up --xrefs flag: extract cross references for JNI functions
+            // Wire up --xrefs flag: extract cross references for JNI functions.
+            // A single shared radare2 session is used for every symbol; opening
+            // one session per symbol was extremely slow for packages exposing
+            // many JNI exports.
             if *xrefs && resolved_so_path.exists() {
-                let mut xrefs_map = std::collections::HashMap::new();
-                for jni in &mut analysis.jni_functions {
-                    if let Ok(resp) = apk::analyze_jni_xrefs(&resolved_so_path, &jni.name) {
-                        jni.xrefs = Some(resp.clone());
-                        xrefs_map.insert(jni.name.clone(), resp);
+                let mut xrefs_map = std::collections::BTreeMap::new();
+
+                let mut requested: Vec<String> =
+                    analysis.jni_functions.iter().map(|j| j.name.clone()).collect();
+                if let Some(sym_filter) = &symbol {
+                    if !requested.iter().any(|s| s == sym_filter) {
+                        requested.push(sym_filter.clone());
                     }
                 }
-                if let Some(sym_filter) = &symbol {
-                    if !xrefs_map.contains_key(sym_filter) {
-                        if let Ok(resp) = apk::analyze_jni_xrefs(&resolved_so_path, sym_filter) {
-                            xrefs_map.insert(sym_filter.clone(), resp);
+
+                if let Ok(batch) = apk::analyze_jni_xrefs_batch(&resolved_so_path, &requested) {
+                    for jni in &mut analysis.jni_functions {
+                        if let Some(resp) = batch.get(&jni.name) {
+                            jni.xrefs = Some(resp.clone());
+                            xrefs_map.insert(jni.name.clone(), resp.clone());
+                        }
+                    }
+                    if let Some(sym_filter) = &symbol {
+                        if let Some(resp) = batch.get(sym_filter) {
+                            xrefs_map.insert(sym_filter.clone(), resp.clone());
                         }
                     }
                 }
+
                 if !xrefs_map.is_empty() {
                     analysis.xrefs = Some(xrefs_map);
                 }

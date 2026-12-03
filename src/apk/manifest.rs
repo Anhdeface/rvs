@@ -66,6 +66,12 @@ pub fn is_dangerous_permission(permission: &str) -> bool {
         "UWB_RANGING",
         "ACTIVITY_RECOGNITION",
     ];
+    // Fast path: an exact match on the fully-qualified permission name is the
+    // common case for standard Android permissions and avoids the suffix scan.
+    if DANGEROUS.contains(&perm) {
+        return true;
+    }
+
     let short_name = perm.rsplit('.').next().unwrap_or(perm);
     DANGEROUS.contains(&short_name) || DANGEROUS.iter().any(|d| perm.ends_with(d))
 }

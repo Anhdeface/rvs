@@ -727,16 +727,32 @@ pub fn dump_resources_and_assets(pkg: &ApkPackage, output_dir: &Path) -> Result<
     let canonical_out = output_dir.canonicalize().unwrap_or_else(|_| output_dir.to_path_buf());
 
     let mut dumped = 0;
-    let all_entries = list_resources_and_assets(pkg);
 
-    for entry in &all_entries {
+    // Iterate the raw package entries rather than the display-sanitized listing.
+    // The sanitized name is only meant for presentation; using it as the lookup
+    // key and as the on-disk path would corrupt entries whose names contain
+    // characters that `sanitize_identifier` rewrites (tabs, newlines, control
+    // bytes) and would apply the wrong sanitization rules to file paths.
+    let mut raw_entries: Vec<(&str, &str)> = Vec::with_capacity(
+        pkg.resource_entries.len() + pkg.asset_entries.len(),
+    );
+    for entry in &pkg.resource_entries {
+        raw_entries.push((entry.name.as_str(), "resource"));
+    }
+    for entry in &pkg.asset_entries {
+        raw_entries.push((entry.name.as_str(), "asset"));
+    }
+
+    for (raw_name, _kind) in &raw_entries {
+        let entry_name = raw_name;
+
         // Sanitize entry.name before writing:
         // - Reject if path begins with '/' or '\'
-        if entry.name.starts_with('/') || entry.name.starts_with('\\') {
+        if entry_name.starts_with('/') || entry_name.starts_with('\\') {
             continue;
         }
 
-        let rel = Path::new(&entry.name);
+        let rel = Path::new(entry_name);
         // - Reject if absolute or contains ParentDir ('..'), RootDir, or Prefix
         if rel.is_absolute()
             || rel
@@ -752,7 +768,7 @@ pub fn dump_resources_and_assets(pkg: &ApkPackage, output_dir: &Path) -> Result<
             continue;
         }
 
-        if let Ok(bytes) = pkg.read_entry(&entry.name) {
+        if let Ok(bytes) = pkg.read_entry(entry_name) {
             if let Some(parent) = target_path.parent() {
                 std::fs::create_dir_all(parent)?;
                 if let Ok(canon_parent) = parent.canonicalize() {
@@ -770,7 +786,7 @@ pub fn dump_resources_and_assets(pkg: &ApkPackage, output_dir: &Path) -> Result<
             }
 
             // Decode AXML if binary XML
-            if (is_binary_axml(&bytes) || entry.name.ends_with(".xml")) && !bytes.is_empty() {
+            if (is_binary_axml(&bytes) || entry_name.ends_with(".xml")) && !bytes.is_empty() {
                 if let Ok(decoded) = decode_raw_manifest(&bytes) {
                     if std::fs::write(&target_path, decoded.as_bytes()).is_ok() {
                         dumped += 1;
