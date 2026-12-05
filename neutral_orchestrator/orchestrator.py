@@ -504,7 +504,7 @@ class NeutralBinaryOrchestrator:
             active_path = comp.path
             if comp.archive_relpath:
                 active_comp_str = comp.archive_relpath
-            elif self.target_type == TargetType.ELF_STANDALONE:
+            elif self.target_type in (TargetType.ELF_STANDALONE, TargetType.PE_STANDALONE):
                 active_comp_str = None
             else:
                 active_comp_str = comp.name

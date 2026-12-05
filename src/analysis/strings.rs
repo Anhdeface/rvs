@@ -34,7 +34,21 @@ struct RawR2String {
 }
 
 pub fn list_strings(driver: &R2Driver, min_len: usize) -> Result<StringsResponse, AppError> {
+    list_strings_filtered(driver, min_len, None)
+}
+
+/// Lists strings matching an optional case-insensitive substring filter.
+///
+/// The filter is applied at the source, before pagination, so that a filtered
+/// query returns every match instead of only the matches that happened to fall
+/// inside the first pagination window.
+pub fn list_strings_filtered(
+    driver: &R2Driver,
+    min_len: usize,
+    filter: Option<&str>,
+) -> Result<StringsResponse, AppError> {
     let raw_strings: Vec<RawR2String> = driver.cmdj("izj")?;
+    let needle = filter.map(|f| f.to_lowercase());
 
     let mut strings = Vec::with_capacity(raw_strings.len());
 
@@ -42,6 +56,12 @@ pub fn list_strings(driver: &R2Driver, min_len: usize) -> Result<StringsResponse
         let text_ref = s.string.as_deref().unwrap_or("");
         if text_ref.len() < min_len {
             continue;
+        }
+
+        if let Some(ref n) = needle {
+            if !text_ref.to_lowercase().contains(n.as_str()) {
+                continue;
+            }
         }
 
         let vaddr = s.vaddr.unwrap_or(0);
@@ -64,4 +84,51 @@ pub fn list_strings(driver: &R2Driver, min_len: usize) -> Result<StringsResponse
         count: strings.len(),
         strings,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Mirrors the filtering rule applied by `list_strings_filtered`, so the
+    /// push-down semantics can be verified without a live radare2 session.
+    fn matches_filter(text: &str, needle: &Option<String>) -> bool {
+        match needle {
+            Some(n) => text.to_lowercase().contains(&n.to_lowercase()),
+            None => true,
+        }
+    }
+
+    #[test]
+    fn test_filter_is_case_insensitive() {
+        assert!(matches_filter("STATUS_SYSTEM_LOCKED", &Some("status".into())));
+        assert!(matches_filter("STATUS_SYSTEM_LOCKED", &Some("STATUS".into())));
+        assert!(matches_filter("STATUS_SYSTEM_LOCKED", &Some("system_locked".into())));
+    }
+
+    #[test]
+    fn test_filter_excludes_non_matching_entries() {
+        assert!(!matches_filter("STATUS_SYSTEM_LOCKED", &Some("flag".into())));
+        assert!(!matches_filter("STATUS_SYSTEM_LOCKED", &Some("zzz".into())));
+    }
+
+    #[test]
+    fn test_absent_filter_keeps_everything() {
+        assert!(matches_filter("anything", &None));
+    }
+
+    #[test]
+    fn test_filter_applies_before_pagination() {
+        // Simulates the defect this filter fixes: a match that sits beyond the
+        // first page must still be reachable once filtering happens upstream.
+        let table: Vec<String> = (0..100)
+            .map(|i| format!("entry_{i:03}"))
+            .chain(std::iter::once("needle_in_last_page".to_string()))
+            .collect();
+
+        let needle = Some("needle".to_string());
+        let filtered: Vec<&String> = table.iter().filter(|s| matches_filter(s, &needle)).collect();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0], "needle_in_last_page");
+    }
 }

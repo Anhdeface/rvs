@@ -3,10 +3,10 @@ neutral_orchestrator/target_ingestion.py - Multi-Format Target Ingestion & Unifi
 
 Part of the Neutral Technical Binary Orchestration Layer.
 Provides:
-1. TargetType enum (ELF_STANDALONE, APK_PACKAGE, DEX_STANDALONE, UNKNOWN).
+1. TargetType enum (ELF_STANDALONE, APK_PACKAGE, DEX_STANDALONE, PE_STANDALONE, UNKNOWN).
 2. TargetComponent dataclass with full metadata, query helpers, and serialization.
-3. TargetClassifier with pure-Python magic byte sniffing for ELF32/ELF64, PIE, DEX, and APK.
-4. Standalone ELF zero-copy ingestion preserving canonical paths and filesystem state.
+3. TargetClassifier with pure-Python magic byte sniffing for ELF32/ELF64, PIE, DEX, APK, and PE.
+4. Standalone ELF/PE zero-copy ingestion preserving canonical paths and filesystem state.
 5. APK container unpacker with Zip Slip defense-in-depth, selective extraction, and natural multidex sorting.
 6. 6-Tier Ephemeral Lifecycle Watchdog (Context Manager, Idempotent Cleanup, GC Finalizer,
    atexit Registry, Deadlock-Free Signal Handlers, and TTL Orphan Sweeper).
@@ -115,6 +115,7 @@ class TargetType(str, enum.Enum):
     ELF_STANDALONE = "elf_standalone"
     APK_PACKAGE = "apk_package"
     DEX_STANDALONE = "dex_standalone"
+    PE_STANDALONE = "pe_standalone"
     UNKNOWN = "unknown"
 
 
@@ -187,6 +188,51 @@ ELF_MACHINE_TO_ABI: Dict[Tuple[int, int], Tuple[str, str]] = {
 # Regex patterns for selective extraction
 DEX_FILENAME_RE = re.compile(r"^classes(?:\d+)?\.dex$")
 NATIVE_SO_RE = re.compile(r"^lib/([^/]+)/([^/]+\.so)$")
+
+# PE (IMAGE_FILE_HEADER.Machine) to canonical ABI
+_PE_MACHINE_TO_ABI: Dict[str, str] = {
+    "0x014c": "x86",           # IMAGE_FILE_MACHINE_I386
+    "0x8664": "x86_64",        # IMAGE_FILE_MACHINE_AMD64
+    "0x01c0": "arm",           # IMAGE_FILE_MACHINE_ARM
+    "0xaa64": "arm64-v8a",     # IMAGE_FILE_MACHINE_ARM64
+}
+
+
+def _parse_pe_header(path: Path) -> Tuple[Optional[int], Optional[str]]:
+    """Parses bitness and machine from a PE/COFF header.
+
+    Returns (bits, machine_hex_string). Both are None when the PE header is
+    truncated or malformed, so that a damaged executable degrades gracefully
+    instead of raising.
+    """
+    try:
+        with open(path, "rb") as f:
+            dos_header = f.read(64)
+            if len(dos_header) < 64:
+                return None, None
+            # e_lfanew is a little-endian DWORD at offset 0x3C.
+            pe_offset = struct.unpack_from("<I", dos_header, 0x3C)[0]
+            if pe_offset <= 0 or pe_offset > 0x10000000:
+                return None, None
+            f.seek(pe_offset)
+            sig = f.read(4)
+            if sig != b"PE\x00\x00":
+                return None, None
+            coff_header = f.read(20)
+            if len(coff_header) < 20:
+                return None, None
+            machine = struct.unpack_from("<H", coff_header, 0)[0]
+            optional_header_size = struct.unpack_from("<H", coff_header, 16)[0]
+            bits: Optional[int] = None
+            if optional_header_size >= 2:
+                magic = struct.unpack_from("<H", f.read(2))[0]
+                if magic == 0x10B:
+                    bits = 32
+                elif magic == 0x20B:
+                    bits = 64
+            return bits, f"0x{machine:04x}"
+    except (OSError, struct.error):
+        return None, None
 
 
 def get_host_abi() -> str:
@@ -577,7 +623,19 @@ class TargetClassifier:
             except zipfile.BadZipFile as e:
                 raise MalformedPackageError(f"Corrupted ZIP container in {path}: {e}") from e
 
-        # 4. Unrecognized Binary Format
+        # 4. Inspect PE / Windows Executable Format
+        if header.startswith(b"MZ"):
+            bits, machine = _parse_pe_header(p)
+            return TargetClassification(
+                target_type=TargetType.PE_STANDALONE,
+                format_name="pe",
+                bits=bits,
+                endianness="little",
+                machine=machine,
+                abi=_PE_MACHINE_TO_ABI.get(machine or "", "x86_64"),
+            )
+
+        # 5. Unrecognized Binary Format
         return TargetClassification(
             target_type=TargetType.UNKNOWN,
             format_name="unknown",
@@ -760,7 +818,7 @@ class UnifiedTarget:
         Resolves to the active binary path passed to downstream rvs engine.
         Returns canonical path for standalone ELF, or active native .so / classes.dex for APK.
         """
-        if self.target_type == TargetType.ELF_STANDALONE:
+        if self.target_type in (TargetType.ELF_STANDALONE, TargetType.PE_STANDALONE):
             return self._primary_path
         if self._selected_component is not None:
             return self._selected_component.path
@@ -917,6 +975,7 @@ def ingest_target(path: str, default_abi: str = "x86_64") -> UnifiedTarget:
     Main entry point for multi-format target ingestion.
 
     - Standalone ELF: Zero-copy passthrough; canonical primary_path; temp_dir=None; is_ephemeral=False.
+    - Standalone PE: Zero-copy passthrough; canonical primary_path; temp_dir=None; is_ephemeral=False.
     - APK Package: Ephemeral extraction with Zip Slip defense; indices DEX and native .so; 6-tier watchdog.
     - DEX Standalone: Non-destructive direct referencing; is_ephemeral=False.
     - Unknown format: Safe encapsulation with target_type=UNKNOWN.
@@ -935,6 +994,24 @@ def ingest_target(path: str, default_abi: str = "x86_64") -> UnifiedTarget:
         return UnifiedTarget(
             primary_path=canonical_path,
             target_type=TargetType.ELF_STANDALONE,
+            components=[component],
+            temp_dir=None,
+            is_ephemeral=False,
+            default_abi=default_abi,
+            original_path=canonical_path,
+        )
+
+    elif classification.target_type == TargetType.PE_STANDALONE:
+        # Zero-copy passthrough, mirroring the standalone ELF contract.
+        component = TargetComponent(
+            path=canonical_path,
+            component_type="elf_so",
+            abi=classification.abi or default_abi,
+            archive_relpath="",
+        )
+        return UnifiedTarget(
+            primary_path=canonical_path,
+            target_type=TargetType.PE_STANDALONE,
             components=[component],
             temp_dir=None,
             is_ephemeral=False,

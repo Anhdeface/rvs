@@ -96,6 +96,10 @@ pub enum Commands {
         /// Minimum string length
         #[arg(short = 'n', long = "min-len", default_value = "4")]
         min_len: usize,
+
+        /// Filter strings by case-insensitive substring match (applied before pagination)
+        #[arg(short = 'F', long = "filter")]
+        filter: Option<String>,
     },
 
     /// List binary symbols, virtual/physical addresses, types, bindings

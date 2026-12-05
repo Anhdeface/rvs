@@ -482,8 +482,8 @@ fn execute_cli(cli: &Cli, command_name: &str, target_str: &str) -> Result<String
             resp.to_json(pretty).map_err(Into::into)
         }
 
-        Commands::Strings { min_len } => {
-            let data = analysis::list_strings(&driver, *min_len)?;
+        Commands::Strings { min_len, filter } => {
+            let data = analysis::list_strings_filtered(&driver, *min_len, filter.as_deref())?;
             match format {
                 OutputFormat::Agent => {
                     let comp = compact::CompactStringsResponse::from(data);
