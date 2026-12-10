@@ -1,6 +1,6 @@
 ---
 name: rvs-reverse-engineering
-description: Autonomous binary reverse engineering, ESIL dynamic emulation, native interactive debugging (ptrace UDS daemon), live runtime instrumentation (r2frida), control-flow gate analysis, deterministic binary patching, Android APK & multi-language analysis using rvs v0.5.1 and its 50 canonical tool MCP agent harness.
+description: Autonomous binary reverse engineering, ESIL dynamic emulation, native interactive debugging (ptrace UDS daemon), live runtime instrumentation (r2frida), control-flow gate analysis, deterministic binary patching, Android APK & multi-language analysis using rvs v0.5.2 and its 51 canonical tool MCP agent harness.
 compatibility: Antigravity CLI, Claude Code, Google Gemini CLI, GitHub Copilot CLI, Cursor
 version: 2.3.0
 ---
@@ -57,7 +57,7 @@ This skill guides AI agents (Antigravity CLI, Claude Code, Gemini CLI, Copilot C
      - Crash diagnosis: `rvs_triage_crash`
      - In-memory CPU simulation: `rvs_dynamic_emulate`
      - Deterministic patching: `rvs_patch_instruction`, `rvs_patch_string`, `rvs_patch_bytes`, `rvs_agent_patch_plan`
-     - Android APK & multi-language analysis: `rvs_apk_info`, `rvs_apk_manifest`, `rvs_apk_resources`, `rvs_apk_dex`, `rvs_apk_native`, `rvs_apk_signature`
+     - Android APK & multi-language analysis: `rvs_apk_info`, `rvs_apk_manifest`, `rvs_apk_resources`, `rvs_apk_dex`, `rvs_apk_native`, `rvs_apk_signature`, `rvs_apk_analyze` (Phase-5 unified report: manifest posture + signature + DEX counts + native/JNI xrefs + framework detection RN/Flutter/Unity/Unreal/Xamarin/Cordova/Kotlin + security findings & risk level)
 
 ### 🚫 Anti-Pattern Prohibition Matrix
 
@@ -92,7 +92,7 @@ All AI agents operating `rvs` via Model Context Protocol (MCP) or the Python har
 - **Unverified Hypothesis Quarantine**: Any preliminary hypothesis must be explicitly tagged as unverified and confirmed via deterministic dynamic emulation (`rvs_dynamic_emulate`), interactive stepping (`rvs_debug_step`), or runtime inspection (`rvs_frida_hook`).
 
 ### 3. Mandatory Tool-First Workflow
-- **Strict Exclusive Utilization of 50 Built-In Tools**: All reverse engineering, static analysis, dynamic emulation, interactive debugging, Frida instrumentation, APK package reconnaissance, and binary patching operations MUST use the 50 canonical `rvs` MCP tools.
+- **Strict Exclusive Utilization of 51 Built-In Tools**: All reverse engineering, static analysis, dynamic emulation, interactive debugging, Frida instrumentation, APK package reconnaissance, and binary patching operations MUST use the 51 canonical `rvs` MCP tools.
 - **Strict Prohibition on Ad-Hoc Scripts**: Agents MUST NOT author, compile, or execute ad-hoc Python scripts (e.g. standalone scripts importing `frida`, `ctypes`, `open(..., "r+b")`, `struct`, or raw `subprocess`) or custom bash scripts when an `rvs` tool or CLI command exists for that task.
 - **Strict Prohibition on Raw Shell Pipes**: Agents MUST NOT invoke raw CLI utilities via bash pipes (`strings`, `objdump`, `readelf`, `nm`, `ltrace`, `strace`, `gdb`, `dd`, `sed`, `awk`). Such commands bypass subprocess isolation, flood the context window with thousands of uncompressed tokens, and bypass the bijective codebook.
 - **Approved Chaining Workflow**: Compose multi-step investigations exclusively through native `rvs` MCP tool calls or the `rvs_agent_harness.py` API:
@@ -101,7 +101,7 @@ All AI agents operating `rvs` via Model Context Protocol (MCP) or the Python har
   - Dynamic simulation: `rvs_dynamic_emulate` -> `rvs_dynamic_trace`
   - Interactive debugging: `rvs_debug_spawn` -> `rvs_debug_breakpoint` -> `rvs_debug_continue` -> `rvs_debug_registers`
   - Live runtime instrumentation: `rvs_frida_attach` / `rvs_frida_spawn` -> `rvs_frida_hook` -> `rvs_frida_hook_return`
-  - Android APK & multi-language inspection: `rvs_apk_info` -> `rvs_apk_manifest` -> `rvs_apk_resources` -> `rvs_apk_dex` -> `rvs_apk_native` -> `rvs_apk_signature`
+  - Android APK & multi-language inspection: `rvs_apk_analyze` (one-shot Phase-5) or `rvs_apk_info` -> `rvs_apk_manifest` -> `rvs_apk_resources` -> `rvs_apk_dex` -> `rvs_apk_native` -> `rvs_apk_signature`
   - Binary patching: `rvs_patch_instruction` -> `rvs_patch_bytes` -> `rvs_agent_patch_plan`
 
 ### 4. Neutral and Compact Mode Configuration & Explicit Overrides
@@ -219,6 +219,7 @@ Agents should select native `rvs` tools according to these scenario-specific ope
    - *Resources & Asset Dumping*: `rvs_apk_resources(file=..., type="asset", dump=True)` — lists and dumps embedded resources, asset configurations, layout XMLs, and string tables without unzipping.
    - *Dalvik Bytecode & Smali*: `rvs_apk_dex(file=..., class="...", method="...", disasm=True, decompile=True)` — analyzes Dalvik DEX bytecode, classes, methods, prototypes, and decompiled pseudo-Java logic.
    - *Native .so & JNI Gates*: `rvs_apk_native(file=..., abi="arm64-v8a", library="libnative.so", xrefs=True)` — extracts native architecture, static `Java_*` JNI exports, and dynamic `RegisterNatives` bindings.
+   - *Unified Phase-5 Report*: `rvs_apk_analyze(file=..., verify=True)` — one-shot manifest posture, signature status, DEX summaries, native/JNI cross-references, framework detection (React Native/Flutter/Unity/Unreal/Xamarin/Cordova/Kotlin), derived security findings and overall `risk_level`.
    - *Signature & Integrity*: `rvs_apk_signature(file=..., verify=True)` — verifies v1 JAR and v2/v3 APK Signing Blocks and extracts X.509 certificate fingerprints.
    - *Live Runtime Instrumentation*: `rvs_frida_attach(target="app.apk", package="com.example.app")` or `rvs_frida_spawn(path="app.apk", package="com.example.app")` — dynamically hooks Android runtime methods and native gates in-memory.
 
@@ -350,7 +351,7 @@ AI agent context windows are finite. Conformance with these directives is mandat
 
 | Directive | Specification | Impact |
 |---|---|---|
-| **1. Always Use Compact Mode** | Ensure `compact=True` (or `-c` CLI flag). Enabled by default across all 50 tools. | **70%–90% token reduction** |
+| **1. Always Use Compact Mode** | Ensure `compact=True` (or `-c` CLI flag). Enabled by default across all 51 tools. | **70%–90% token reduction** |
 | **2. Enforce Endpoint Pagination** | Large endpoints enforce strict pagination defaults: `symbols` (default: 50), `classes` (default: 50), `modules` (default: 30). Use `limit` and `offset`. | Eliminates 10k+ line JSON dumps |
 | **3. Prefer Register Diffs** | Read `register_diff` / `data.diff` instead of full architectural dumps. Unchanged registers are excluded. | Eliminates 95% redundant register tokens |
 | **4. Strict Trace Step Budgets** | Restrict `rvs_dynamic_trace` to 15–30 steps and `rvs_dynamic_emulate` to 50–100 steps. Use `until` to halt at specific gates. | Prevents runaway trace dumps |
@@ -397,7 +398,7 @@ All commands and MCP tools map runtime results to standard exit codes (0–6):
 
 ---
 
-## 🛠️ Complete 50-Tool Canonical MCP Catalog
+## 🛠️ Complete 51-Tool Canonical MCP Catalog
 
 ### Phase 1: Static Reconnaissance & Triage
 *Initial binary profiling, architecture classification, security mitigations, symbols, strings, and automated triage.*
@@ -916,6 +917,15 @@ Inspect and dump Android APK resources, asset directories, and string table valu
 - `type` (`string`, optional): Optional resource type filter (e.g. 'asset', 'layout', 'drawable', 'string', 'xml').
 - `name` (`string`, optional): Optional resource or asset filename substring filter.
 - `dump` (`boolean`, optional): Dump raw text or decoded content of matched resource entries. Defaults to false.
+- `compact` (`boolean`, optional): Emit token-optimized compact output. Defaults to true.
+
+#### `rvs_apk_analyze`
+Phase-5 unified one-shot APK analysis: manifest posture, signature status, DEX summaries, native/JNI cross-references, framework detection (React Native/Flutter/Unity/Unreal/Xamarin/Cordova/Kotlin) and derived security findings with an overall risk level.
+
+**Parameters:**
+- `file` (`string`, **required**): Path to the target APK archive, unpacked directory, or standalone DEX/SO file.
+- `verify` (`boolean`, optional): Cryptographically verify v2/v3 content digests. Defaults to false.
+- `fields` (`string`, optional): Optional comma-separated list of field names to retain in response data.
 - `compact` (`boolean`, optional): Emit token-optimized compact output. Defaults to true.
 
 #### `rvs_apk_signature`

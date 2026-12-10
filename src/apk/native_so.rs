@@ -54,6 +54,40 @@ pub struct JniMethodCrossReference {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<u64>,
     pub registration_type: String, // "static_export", "dynamic_registernatives", "unresolved"
+    /// Additive Phase-4 match confidence: "high" | "medium" | "low" | "none".
+    #[serde(default)]
+    pub match_confidence: String,
+    /// Additive Phase-4 explanation of the evidence behind the match.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_evidence: Option<String>,
+}
+
+/// One `JNINativeMethod` table entry recovered from a non-executable LOAD
+/// segment: `{name_ptr, signature_ptr, fn_ptr}` validated against strings in
+/// the image and a function pointer landing in an executable segment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JniNativeMethodRegistration {
+    pub method_name: String,
+    pub jni_signature: String,
+    pub function_address: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub function_symbol: Option<String>,
+    /// Virtual address of the table entry itself.
+    pub registration_address: u64,
+    /// "high" when fn_ptr resolves to a known symbol, otherwise "medium".
+    pub confidence: String,
+}
+
+/// A direct branch from code to the `RegisterNatives` PLT stub, when the
+/// target architecture encoding could be decoded statically.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisterNativesCallSite {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub caller_symbol: Option<String>,
+    pub call_address: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plt_address: Option<u64>,
+    pub in_jni_onload: bool,
 }
 
 /// Analysis result for an Android native `.so` shared library.
@@ -76,6 +110,12 @@ pub struct NativeLibraryAnalysis {
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub symbols: Vec<NativeSymbol>,
     pub register_natives_detected: bool,
+    /// Additive Phase-4: validated `JNINativeMethod` table entries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jni_native_methods: Vec<JniNativeMethodRegistration>,
+    /// Additive Phase-4: static call sites targeting the RegisterNatives PLT.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub register_natives_call_sites: Vec<RegisterNativesCallSite>,
     /// Cross-reference index keyed by symbol name.
     ///
     /// A `BTreeMap` is used so the serialized JSON has a stable, deterministic
@@ -233,6 +273,170 @@ fn is_internal_symbol(name: &str) -> bool {
         return true;
     }
     false
+}
+
+fn va_to_offset(elf: &goblin::elf::Elf, va: u64) -> Option<usize> {
+    for ph in &elf.program_headers {
+        if ph.p_type == goblin::elf::program_header::PT_LOAD
+            && va >= ph.p_vaddr && va < ph.p_vaddr.saturating_add(ph.p_filesz)
+        {
+            return Some((ph.p_offset + (va - ph.p_vaddr)) as usize);
+        }
+    }
+    None
+}
+
+fn in_exec_segment(elf: &goblin::elf::Elf, va: u64) -> bool {
+    elf.program_headers.iter().any(|ph| {
+        ph.p_type == goblin::elf::program_header::PT_LOAD && (ph.p_flags & 1) == 1
+            && va >= ph.p_vaddr && va < ph.p_vaddr.saturating_add(ph.p_memsz.max(ph.p_filesz))
+    })
+}
+
+fn read_cstr_at(bytes: &[u8], elf: &goblin::elf::Elf, va: u64) -> Option<String> {
+    let off = va_to_offset(elf, va)?;
+    let slice = bytes.get(off..)?;
+    let end = slice.iter().position(|&b| b == 0)?;
+    if end == 0 || end > 512 { return None; }
+    std::str::from_utf8(&slice[..end]).ok().map(|s| s.to_string())
+}
+
+fn is_valid_jni_method_name(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 255 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+        && s.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '$')
+}
+
+fn is_valid_jni_signature(s: &str) -> bool {
+    if !s.starts_with('(') || s.len() < 3 { return false; }
+    let close = match s.find(')') { Some(i) => i, None => return false };
+    let valid_type = |t: &str, allow_void: bool| -> bool {
+        if t.is_empty() { return false; }
+        let b = t.as_bytes(); let mut i = 0;
+        type Rec = fn(&[u8], &mut usize, bool) -> bool;
+        fn one(b: &[u8], i: &mut usize, allow_void: bool) -> bool {
+            if *i >= b.len() { return false; }
+            match b[*i] {
+                b'V' => { if allow_void { *i += 1; true } else { false } }
+                b'Z' | b'B' | b'C' | b'S' | b'I' | b'J' | b'F' | b'D' => { *i += 1; true }
+                b'[' => { *i += 1; one(b, i, false) }
+                b'L' => {
+                    *i += 1;
+                    let start = *i;
+                    while *i < b.len() && b[*i] != b';' { *i += 1; }
+                    *i > start && *i < b.len() && { *i += 1; true }
+                }
+                _ => false,
+            }
+        }
+        let _: Rec = one;
+        while i < b.len() { if !one(b, &mut i, allow_void) { return false; } }
+        i == b.len()
+    };
+    (valid_type(&s[1..close], false) || s[1..close].is_empty())
+        && valid_type(&s[close + 1..], true)
+}
+
+fn read_ptr(bytes: &[u8], off: usize, is_64: bool, little: bool) -> Option<u64> {
+    if is_64 {
+        let s = bytes.get(off..off + 8)?;
+        Some(if little { u64::from_le_bytes(s.try_into().ok()?) } else { u64::from_be_bytes(s.try_into().ok()?) })
+    } else {
+        let s = bytes.get(off..off + 4)?;
+        Some(if little { u32::from_le_bytes(s.try_into().ok()?) as u64 } else { u32::from_be_bytes(s.try_into().ok()?) as u64 })
+    }
+}
+
+fn extract_jni_native_methods(bytes: &[u8], elf: &goblin::elf::Elf, symbols: &[NativeSymbol]) -> Vec<JniNativeMethodRegistration> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let ptr_sz = if elf.is_64 { 8 } else { 4 };
+    for ph in &elf.program_headers {
+        if ph.p_type != goblin::elf::program_header::PT_LOAD || (ph.p_flags & 1) == 1 || ph.p_filesz < (ptr_sz * 3) as u64 { continue; }
+        let seg_start = ph.p_offset as usize;
+        let seg_end = (ph.p_offset + ph.p_filesz) as usize;
+        let mut off = seg_start;
+        while off + ptr_sz * 3 <= seg_end.min(bytes.len()) {
+            if let (Some(p0), Some(p1), Some(p2)) = (read_ptr(bytes, off, elf.is_64, elf.little_endian), read_ptr(bytes, off + ptr_sz, elf.is_64, elf.little_endian), read_ptr(bytes, off + ptr_sz * 2, elf.is_64, elf.little_endian)) {
+                if p0 != 0 && p1 != 0 && p2 != 0 && in_exec_segment(elf, p2) {
+                    if let (Some(name), Some(sig)) = (read_cstr_at(bytes, elf, p0), read_cstr_at(bytes, elf, p1)) {
+                        if is_valid_jni_method_name(&name) && is_valid_jni_signature(&sig) {
+                            let key = (name.clone(), sig.clone(), p2);
+                            if seen.insert(key) {
+                                let sym = symbols.iter().find(|s| s.address == p2 && !s.is_import);
+                                out.push(JniNativeMethodRegistration {
+                                    method_name: name, jni_signature: sig, function_address: p2,
+                                    function_symbol: sym.map(|s| s.name.clone()),
+                                    registration_address: ph.p_vaddr + (off - seg_start) as u64,
+                                    confidence: if sym.is_some() { "high".into() } else { "medium".into() },
+                                });
+                                if out.len() >= 256 { return out; }
+                            }
+                            off += ptr_sz * 3;
+                            continue;
+                        }
+                    }
+                }
+            }
+            off += ptr_sz;
+        }
+    }
+    out
+}
+
+fn symbol_containing<'a>(symbols: &'a [NativeSymbol], addr: u64) -> Option<&'a NativeSymbol> {
+    symbols.iter().filter(|s| s.address <= addr && s.size > 0 && addr < s.address + s.size && s.sym_type == "FUNC")
+        .max_by_key(|s| s.address)
+}
+
+fn extract_registernatives_call_sites(bytes: &[u8], elf: &goblin::elf::Elf, symbols: &[NativeSymbol]) -> Vec<RegisterNativesCallSite> {
+    let is_aarch64 = elf.header.e_machine == goblin::elf::header::EM_AARCH64;
+    let is_x86_64 = elf.header.e_machine == goblin::elf::header::EM_X86_64;
+    if !is_aarch64 && !is_x86_64 { return Vec::new(); }
+    let plt = elf.section_headers.iter().find(|sh| elf.shdr_strtab.get_at(sh.sh_name).map(|n| n == ".plt").unwrap_or(false));
+    let Some(plt) = plt else { return Vec::new() };
+    let reg_idx = elf.pltrelocs.iter().position(|r| {
+        let si = r.r_sym as usize;
+        elf.dynsyms.get(si).and_then(|s| elf.dynstrtab.get_at(s.st_name)).map(|n| n == "RegisterNatives").unwrap_or(false)
+    });
+    let Some(idx) = reg_idx else { return Vec::new() };
+    let stub = plt.sh_addr + 16 * (idx as u64 + 1);
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for ph in &elf.program_headers {
+        if ph.p_type != goblin::elf::program_header::PT_LOAD || (ph.p_flags & 1) == 0 { continue; }
+        let start = ph.p_offset as usize; let end = ((ph.p_offset + ph.p_filesz) as usize).min(bytes.len());
+        if is_aarch64 {
+            let mut off = start;
+            while off + 4 <= end {
+                let va = ph.p_vaddr + (off - start) as u64;
+                let insn = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+                if insn >> 26 == 0b100101 {
+                    let imm = ((insn & 0x3ff_ffff) << 6) as i32 >> 6;
+                    if va.wrapping_add((imm as i64 * 4) as u64) == stub && seen.insert(va) {
+                        let caller = symbol_containing(symbols, va);
+                        out.push(RegisterNativesCallSite { caller_symbol: caller.map(|s| s.name.clone()), call_address: va, plt_address: Some(stub), in_jni_onload: caller.is_some_and(|s| s.name == "JNI_OnLoad") });
+                        if out.len() >= 32 { return out; }
+                    }
+                }
+                off += 4;
+            }
+        } else {
+            let mut off = start;
+            while off + 5 <= end {
+                if bytes[off] == 0xE8 {
+                    let va = ph.p_vaddr + (off - start) as u64;
+                    let rel = i32::from_le_bytes(bytes[off + 1..off + 5].try_into().unwrap());
+                    if va.wrapping_add(5).wrapping_add(rel as u64) == stub && seen.insert(va) {
+                        let caller = symbol_containing(symbols, va);
+                        out.push(RegisterNativesCallSite { caller_symbol: caller.map(|s| s.name.clone()), call_address: va, plt_address: Some(stub), in_jni_onload: caller.is_some_and(|s| s.name == "JNI_OnLoad") });
+                        if out.len() >= 32 { return out; }
+                    }
+                }
+                off += 1;
+            }
+        }
+    }
+    out
 }
 
 /// Parse raw ELF shared library bytes and extract JNI entry points and metadata.
@@ -406,10 +610,20 @@ pub fn parse_native_so_bytes(bytes: &[u8], file_name: &str) -> Result<NativeLibr
 
     symbols.sort_by(|a, b| (a.address, &a.name).cmp(&(b.address, &b.name)));
 
-    // 3. Dynamic RegisterNatives detection
-    let register_natives_detected = exported_set.contains("RegisterNatives")
+    // 3. Dynamic RegisterNatives detection (Phase-4 deepened below).
+    let mut register_natives_detected = exported_set.contains("RegisterNatives")
         || imported_set.contains("RegisterNatives")
         || bytes.windows(15).any(|w| w == b"RegisterNatives");
+
+    // Phase-4: recover validated JNINativeMethod tables and direct
+    // RegisterNatives PLT call sites. Bounded work: capped result counts,
+    // single pass over non-exec LOAD data / exec code per library.
+    let jni_native_methods = extract_jni_native_methods(bytes, &elf, &symbols);
+    let register_natives_call_sites =
+        extract_registernatives_call_sites(bytes, &elf, &symbols);
+    if !jni_native_methods.is_empty() {
+        register_natives_detected = true;
+    }
 
     let exported_symbols: Vec<String> = exported_set.into_iter().collect();
     let imported_symbols: Vec<String> = imported_set.into_iter().collect();
@@ -430,6 +644,8 @@ pub fn parse_native_so_bytes(bytes: &[u8], file_name: &str) -> Result<NativeLibr
         imported_symbols,
         symbols,
         register_natives_detected,
+        jni_native_methods,
+        register_natives_call_sites,
         xrefs: None,
     })
 }
@@ -523,6 +739,8 @@ pub fn correlate_jni_methods(
                         abi: Some(lib.abi.clone()),
                         address: Some(jni.address),
                         registration_type: "static_export".to_string(),
+                        match_confidence: if jni.demangled_class.is_some() { "high".to_string() } else { "medium".to_string() },
+                        match_evidence: Some(if jni.demangled_class.is_some() { "Static JNI export demangles to matching class and method".to_string() } else { "Static JNI export method-name match only".to_string() }),
                     });
                     matched = true;
                     break;
@@ -534,11 +752,31 @@ pub fn correlate_jni_methods(
         }
 
         if !matched {
+            // Phase-4: validated JNINativeMethod table (name+signature) is high confidence.
+            for lib in native_libs {
+                if let Some(reg) = lib.jni_native_methods.iter().find(|r| r.method_name == m.name && (r.jni_signature == m.signature || m.signature.is_empty())) {
+                    results.push(JniMethodCrossReference {
+                        dalvik_class: String::new(),
+                        dalvik_method: m.name.clone(),
+                        dalvik_signature: m.signature.clone(),
+                        native_symbol: reg.function_symbol.clone(),
+                        library_path: Some(lib.file_name.clone()),
+                        abi: Some(lib.abi.clone()),
+                        address: Some(reg.function_address),
+                        registration_type: "dynamic_registernatives".to_string(),
+                        match_confidence: "high".to_string(),
+                        match_evidence: Some(format!("JNINativeMethod table entry signature {} at 0x{:x}", reg.jni_signature, reg.registration_address)),
+                    });
+                    matched = true;
+                    break;
+                }
+            }
+            if matched { continue; }
             let any_dynamic = native_libs.iter().any(|l| l.register_natives_detected);
-            let registration_type = if any_dynamic {
-                "dynamic_registernatives".to_string()
+            let (registration_type, match_confidence, match_evidence) = if any_dynamic {
+                ("dynamic_registernatives".to_string(), "low".to_string(), Some("RegisterNatives/JNINativeMethod table detected in library, but no entry matched this method".to_string()))
             } else {
-                "unresolved".to_string()
+                ("unresolved".to_string(), "none".to_string(), Some("No static JNI export or RegisterNatives evidence found".to_string()))
             };
 
             results.push(JniMethodCrossReference {
@@ -550,6 +788,8 @@ pub fn correlate_jni_methods(
                 abi: None,
                 address: None,
                 registration_type,
+                match_confidence,
+                match_evidence,
             });
         }
     }
@@ -571,6 +811,8 @@ pub fn correlate_jni_methods(
                     abi: Some(lib.abi.clone()),
                     address: Some(jni.address),
                     registration_type: "static_export".to_string(),
+                    match_confidence: if jni.demangled_class.is_some() { "high".to_string() } else { "medium".to_string() },
+                    match_evidence: Some("Unmatched static JNI export enumerated from native library".to_string()),
                 });
             }
         }
@@ -624,6 +866,8 @@ pub fn cross_reference_classes(
                             abi: Some(lib.abi.clone()),
                             address: Some(jni.address),
                             registration_type: "static_export".to_string(),
+                            match_confidence: "high".to_string(),
+                            match_evidence: Some("Static JNI export demangles to matching class and method".to_string()),
                         });
                         matched = true;
                         break;
@@ -653,6 +897,8 @@ pub fn cross_reference_classes(
                                 abi: Some(lib.abi.clone()),
                                 address: Some(jni.address),
                                 registration_type: "static_export".to_string(),
+                                match_confidence: "medium".to_string(),
+                                match_evidence: Some("Static JNI export method-name match only (class mismatch)".to_string()),
                             });
                             matched = true;
                             break;
@@ -665,11 +911,32 @@ pub fn cross_reference_classes(
             }
 
             if !matched {
+                // Phase-4: validated JNINativeMethod table (name+signature) is high confidence.
+                for lib in native_libs {
+                    if let Some(reg) = lib.jni_native_methods.iter().find(|r| r.method_name == m.name && (r.jni_signature == m.signature || m.signature.is_empty())) {
+                        results.push(JniMethodCrossReference {
+                            dalvik_class: clean_class_name.clone(),
+                            dalvik_method: m.name.clone(),
+                            dalvik_signature: m.signature.clone(),
+                            native_symbol: reg.function_symbol.clone(),
+                            library_path: Some(lib.file_name.clone()),
+                            abi: Some(lib.abi.clone()),
+                            address: Some(reg.function_address),
+                            registration_type: "dynamic_registernatives".to_string(),
+                            match_confidence: "high".to_string(),
+                            match_evidence: Some(format!("JNINativeMethod table entry signature {} at 0x{:x}", reg.jni_signature, reg.registration_address)),
+                        });
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            if !matched {
                 let any_dynamic = native_libs.iter().any(|l| l.register_natives_detected);
-                let registration_type = if any_dynamic {
-                    "dynamic_registernatives".to_string()
+                let (registration_type, match_confidence, match_evidence) = if any_dynamic {
+                    ("dynamic_registernatives".to_string(), "low".to_string(), Some("RegisterNatives/JNINativeMethod table detected in library, but no entry matched this method".to_string()))
                 } else {
-                    "unresolved".to_string()
+                    ("unresolved".to_string(), "none".to_string(), Some("No static JNI export or RegisterNatives evidence found".to_string()))
                 };
 
                 results.push(JniMethodCrossReference {
@@ -681,6 +948,8 @@ pub fn cross_reference_classes(
                     abi: None,
                     address: None,
                     registration_type,
+                    match_confidence,
+                    match_evidence,
                 });
             }
         }
@@ -715,6 +984,8 @@ pub fn cross_reference_classes(
                     abi: Some(lib.abi.clone()),
                     address: Some(jni.address),
                     registration_type: "static_export".to_string(),
+                    match_confidence: if jni.demangled_class.is_some() { "high".to_string() } else { "medium".to_string() },
+                    match_evidence: Some("Unmatched static JNI export enumerated from native library".to_string()),
                 });
             }
         }
@@ -1003,6 +1274,161 @@ mod tests {
             let libs = pkg.analyze_native_libraries().expect("analyze no-so libs");
             assert!(libs.is_empty(), "Expected empty native libraries list");
         }
+    }
+
+    /// Minimal synthetic AArch64 ELF64 exercising Phase-4 dynamic JNI recovery:
+    /// a validated `JNINativeMethod` table in a non-exec LOAD segment whose
+    /// fn_ptr lands in the exec segment, and a direct `BL` from `JNI_OnLoad`
+    /// to the `RegisterNatives` PLT stub (via a DT_JMPREL relocation).
+    fn synthetic_dynamic_jni_elf() -> Vec<u8> {
+        const EXEC_OFF: usize = 0x1000;
+        const EXEC_VA: u64 = 0x1_0000;
+        const DATA_OFF: usize = 0x2000;
+        const DATA_VA: u64 = 0x2_0000;
+        const PLT_VA: u64 = 0x1_0200;
+        const STUB_VA: u64 = PLT_VA + 16; // first PLT reloc (dynsym idx 1)
+        let mut b = vec![0u8; 0x4000];
+        // ELF header (64 bytes) + 3 program headers at 64.
+        b[0..4].copy_from_slice(b"\x7fELF");
+        b[4] = 2; // ELFCLASS64
+        b[5] = 1; // ELFDATA2LSB
+        b[6] = 1; // EV_CURRENT
+        let put16 = |b: &mut [u8], off: usize, v: u16| b[off..off + 2].copy_from_slice(&v.to_le_bytes());
+        let put32 = |b: &mut [u8], off: usize, v: u32| b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        let put64 = |b: &mut [u8], off: usize, v: u64| b[off..off + 8].copy_from_slice(&v.to_le_bytes());
+        put16(&mut b, 16, 3); // ET_DYN
+        put16(&mut b, 18, 183); // EM_AARCH64
+        put32(&mut b, 20, 1);
+        put64(&mut b, 32, 64); // e_phoff
+        put64(&mut b, 40, 0x3000); // e_shoff
+        put16(&mut b, 52, 64); // e_ehsize
+        put16(&mut b, 54, 56); // e_phentsize
+        put16(&mut b, 56, 3); // e_phnum
+        put16(&mut b, 58, 64); // e_shentsize
+        put16(&mut b, 60, 8); // e_shnum
+        put16(&mut b, 62, 7); // e_shstrndx
+        // Program headers: exec LOAD, data LOAD, DYNAMIC.
+        let phdr = |b: &mut [u8], idx: usize, ty: u32, flags: u32, off: u64, va: u64, sz: u64| {
+            let o = 64 + idx * 56;
+            b[o..o + 4].copy_from_slice(&ty.to_le_bytes());
+            b[o + 4..o + 8].copy_from_slice(&flags.to_le_bytes());
+            b[o + 8..o + 16].copy_from_slice(&off.to_le_bytes());
+            b[o + 16..o + 24].copy_from_slice(&va.to_le_bytes());
+            b[o + 24..o + 32].copy_from_slice(&va.to_le_bytes());
+            b[o + 32..o + 40].copy_from_slice(&sz.to_le_bytes());
+            b[o + 40..o + 48].copy_from_slice(&sz.to_le_bytes());
+            b[o + 48..o + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+        };
+        phdr(&mut b, 0, 1, 5, EXEC_OFF as u64, EXEC_VA, 0x100);
+        phdr(&mut b, 1, 1, 4, DATA_OFF as u64, DATA_VA, 0x700);
+        phdr(&mut b, 2, 2, 4, (DATA_OFF + 0x100) as u64, DATA_VA + 0x100, 10 * 16);
+        // Exec segment: BL JNI_OnLoad(EXEC_VA) -> RegisterNatives PLT stub; RET at fn.
+        let imm = ((STUB_VA - EXEC_VA) / 4) as u32;
+        let bl = 0x9400_0000u32 | (imm & 0x03ff_ffff);
+        b[EXEC_OFF..EXEC_OFF + 4].copy_from_slice(&bl.to_le_bytes());
+        b[EXEC_OFF + 0x40..EXEC_OFF + 0x44].copy_from_slice(&0xd65f03c0u32.to_le_bytes()); // RET
+        // Data segment: strings, JNINativeMethod table, DT_* entries, rela.plt.
+        let name_va = DATA_VA + 0x50;
+        let sig_va = DATA_VA + 0x70;
+        b[DATA_OFF + 0x50..DATA_OFF + 0x50 + 11].copy_from_slice(b"nativeTest\0");
+        let sig = b"(Ljava/lang/String;)Z\0";
+        b[DATA_OFF + 0x70..DATA_OFF + 0x70 + sig.len()].copy_from_slice(sig);
+        let fn_va = EXEC_VA + 0x40;
+        put64(&mut b, DATA_OFF, name_va);
+        put64(&mut b, DATA_OFF + 8, sig_va);
+        put64(&mut b, DATA_OFF + 16, fn_va);
+        let dynstr = b"\0RegisterNatives\0";
+        let dyn_entries: [(i64, u64); 10] = [
+            (23, DATA_VA + 0x180), // DT_JMPREL
+            (2, 24),               // DT_PLTRELSZ
+            (20, 7),               // DT_PLTREL = DT_RELA
+            (9, 24),               // DT_RELAENT
+            (19, 24),              // DT_RELENT (ignored)
+            (6, DATA_VA + 0x200),  // DT_SYMTAB
+            (5, DATA_VA + 0x300),  // DT_STRTAB
+            (10, dynstr.len() as u64), // DT_STRSZ
+            (4, DATA_VA + 0x350),  // DT_HASH: nbucket=0, nchain=2
+            (0, 0),                // DT_NULL
+        ];
+        for (i, (tag, val)) in dyn_entries.iter().enumerate() {
+            let o = DATA_OFF + 0x100 + i * 16;
+            b[o..o + 8].copy_from_slice(&tag.to_le_bytes());
+            b[o + 8..o + 16].copy_from_slice(&val.to_le_bytes());
+        }
+        // .rel.plt: one Rela, r_sym=1 (RegisterNatives), type 1027 (R_AARCH64_JUMP_SLOT).
+        put64(&mut b, DATA_OFF + 0x180, 0);
+        put64(&mut b, DATA_OFF + 0x188, (1u64 << 32) | 1027);
+        put64(&mut b, DATA_OFF + 0x190, 0);
+        // DT_HASH at DATA+0x350: nbucket=1, nchain=2 (goblin reads nchain).
+        put32(&mut b, DATA_OFF + 0x350, 1);
+        put32(&mut b, DATA_OFF + 0x354, 2);
+        // String tables.
+        let dynstr = b"\0RegisterNatives\0";
+        b[DATA_OFF + 0x300..DATA_OFF + 0x300 + dynstr.len()].copy_from_slice(dynstr);
+        let strtab = b"\0JNI_OnLoad\0nativeTestImpl\0";
+        b[DATA_OFF + 0x500..DATA_OFF + 0x500 + strtab.len()].copy_from_slice(strtab);
+        let shstr = b"\0.plt\0.dynsym\0.dynstrtab\0.rel.plt\0.symtab\0.strtab\0.shstrtab\0";
+        b[DATA_OFF + 0x600..DATA_OFF + 0x600 + shstr.len()].copy_from_slice(shstr);
+        let sh_name = |name: &str| -> u32 {
+            shstr.windows(name.len()).position(|w| w == name.as_bytes()).unwrap() as u32
+        };
+        // .dynsym (sec 2): [null, RegisterNatives(UNDEF)] at DATA+0x200.
+        let dynsym = DATA_OFF + 0x200;
+        put32(&mut b, dynsym + 24, 1); // st_name -> "RegisterNatives"
+        b[dynsym + 24 + 4] = 0x10; // STB_GLOBAL<<4 | STT_NOTYPE
+        // .symtab (sec 5): [null, JNI_OnLoad, nativeTestImpl] at DATA+0x400.
+        let symtab = DATA_OFF + 0x400;
+        put32(&mut b, symtab + 24, 1); // st_name -> "JNI_OnLoad"
+        b[symtab + 24 + 4] = 0x12; // GLOBAL FUNC
+        put16(&mut b, symtab + 24 + 6, 1); // shndx
+        put64(&mut b, symtab + 24 + 8, EXEC_VA);
+        put64(&mut b, symtab + 24 + 16, 16);
+        put32(&mut b, symtab + 48, 12); // st_name -> "nativeTestImpl"
+        b[symtab + 48 + 4] = 0x12;
+        put16(&mut b, symtab + 48 + 6, 1);
+        put64(&mut b, symtab + 48 + 8, fn_va);
+        put64(&mut b, symtab + 48 + 16, 8);
+        // Section headers at 0x3000 (8 * 64).
+        let shdr = |b: &mut [u8], idx: usize, name: u32, ty: u32, flags: u64, addr: u64,
+                    off: u64, size: u64, link: u32, entsize: u64| {
+            let o = 0x3000 + idx * 64;
+            b[o..o + 4].copy_from_slice(&name.to_le_bytes());
+            b[o + 4..o + 8].copy_from_slice(&ty.to_le_bytes());
+            b[o + 8..o + 16].copy_from_slice(&flags.to_le_bytes());
+            b[o + 16..o + 24].copy_from_slice(&addr.to_le_bytes());
+            b[o + 24..o + 32].copy_from_slice(&off.to_le_bytes());
+            b[o + 32..o + 40].copy_from_slice(&size.to_le_bytes());
+            b[o + 40..o + 44].copy_from_slice(&link.to_le_bytes());
+            b[o + 56..o + 64].copy_from_slice(&entsize.to_le_bytes());
+        };
+        shdr(&mut b, 1, sh_name(".plt"), 1, 0x6, PLT_VA, 0x1200, 0x20, 0, 16);
+        shdr(&mut b, 2, sh_name(".dynsym"), 11, 0x2, DATA_VA + 0x200, (DATA_OFF + 0x200) as u64, 48, 3, 24);
+        shdr(&mut b, 3, sh_name(".dynstrtab"), 3, 0x2, DATA_VA + 0x300, (DATA_OFF + 0x300) as u64, dynstr.len() as u64, 0, 0);
+        shdr(&mut b, 4, sh_name(".rel.plt"), 4, 0x2, DATA_VA + 0x180, (DATA_OFF + 0x180) as u64, 24, 2, 24);
+        shdr(&mut b, 5, sh_name(".symtab"), 2, 0, 0, (DATA_OFF + 0x400) as u64, 72, 6, 24);
+        shdr(&mut b, 6, sh_name(".strtab"), 3, 0, 0, (DATA_OFF + 0x500) as u64, strtab.len() as u64, 0, 0);
+        shdr(&mut b, 7, sh_name(".shstrtab"), 3, 0, 0, (DATA_OFF + 0x600) as u64, shstr.len() as u64, 0, 0);
+        b
+    }
+
+    #[test]
+    fn test_synthetic_jni_native_methods_and_registernatives_callsite() {
+        let bytes = synthetic_dynamic_jni_elf();
+        let analysis = parse_native_so_bytes(&bytes, "libsynthetic.so").unwrap();
+        assert_eq!(analysis.jni_native_methods.len(), 1, "expected one JNINativeMethod entry: {:?}", analysis.jni_native_methods);
+        let reg = &analysis.jni_native_methods[0];
+        assert_eq!(reg.method_name, "nativeTest");
+        assert_eq!(reg.jni_signature, "(Ljava/lang/String;)Z");
+        assert_eq!(reg.function_address, 0x1_0040);
+        assert_eq!(reg.function_symbol.as_deref(), Some("nativeTestImpl"));
+        assert_eq!(reg.confidence, "high");
+        assert_eq!(analysis.register_natives_call_sites.len(), 1, "expected one RegisterNatives PLT call site: {:?}", analysis.register_natives_call_sites);
+        let site = &analysis.register_natives_call_sites[0];
+        assert_eq!(site.call_address, 0x1_0000);
+        assert_eq!(site.plt_address, Some(0x1_0210));
+        assert!(site.in_jni_onload);
+        assert_eq!(site.caller_symbol.as_deref(), Some("JNI_OnLoad"));
+        assert!(analysis.register_natives_detected);
     }
 
     #[test]

@@ -95,6 +95,7 @@ fn main() -> ExitCode {
             | ApkCommands::So { path, .. }
             | ApkCommands::Resources { path, .. }
             | ApkCommands::Signature { path, .. }
+            | ApkCommands::Analyze { path, .. }
             | ApkCommands::Unpack { path, .. } => path.display().to_string(),
         },
         _ => cli.file.as_ref().map(|f| f.display().to_string()).unwrap_or_default(),
@@ -159,6 +160,7 @@ fn main() -> ExitCode {
         Commands::Apk(ApkCommands::So { .. }) => "apk so",
         Commands::Apk(ApkCommands::Resources { .. }) => "apk resources",
         Commands::Apk(ApkCommands::Signature { .. }) => "apk signature",
+        Commands::Apk(ApkCommands::Analyze { .. }) => "apk analyze",
         Commands::Apk(ApkCommands::Unpack { .. }) => "apk unpack",
     };
 
@@ -1052,6 +1054,18 @@ fn handle_apk_command(
 
             let languages = pkg.detect_languages();
 
+            // Additive Phase-1: surface the archive equivalent of the
+            // directory-validation message without changing success semantics.
+            let warnings = if manifest.is_none()
+                && pkg.manifest_data.is_none()
+                && pkg.dex_entries.is_empty()
+                && pkg.native_libraries.is_empty()
+            {
+                vec!["Archive contains no Android artifacts (AndroidManifest.xml, DEX, or native libraries)".to_string()]
+            } else {
+                Vec::new()
+            };
+
             let data = compact::ApkInspectData {
                 source_type,
                 package_name,
@@ -1062,6 +1076,9 @@ fn handle_apk_command(
                 dex_files,
                 native_libraries,
                 languages,
+                total_resources: pkg.resource_entries.len(),
+                total_assets: pkg.asset_entries.len(),
+                warnings,
             };
 
             if compact_flag {
@@ -1234,12 +1251,16 @@ fn handle_apk_command(
                             classes_count: combined_classes.len(),
                             methods_count: total_methods,
                             strings_count: total_strings,
+                            total_classes: Some(combined_classes.len()),
+                            total_methods: Some(total_methods),
                             classes: combined_classes,
                             strings: Some(all_strings),
                             disassembly: None,
                             smali: None,
                             decompiled: None,
                             summary: None,
+                            truncated: false,
+                            disassembled_methods: None,
                         }
                     }
                 } else if let Some(target_dex) = &dex_file {
@@ -1286,12 +1307,16 @@ fn handle_apk_command(
                         classes_count: combined_classes.len(),
                         methods_count: total_methods,
                         strings_count: total_strings,
+                        total_classes: Some(combined_classes.len()),
+                        total_methods: Some(total_methods),
                         classes: combined_classes,
                         strings: Some(all_strings),
                         disassembly: None,
                         smali: None,
                         decompiled: None,
                         summary: None,
+                        truncated: false,
+                        disassembled_methods: None,
                     }
                 }
             };
@@ -1321,6 +1346,7 @@ fn handle_apk_command(
                 let is_filtered = class.is_some() || method.is_some();
                 let max_disasm_methods = if is_filtered { usize::MAX } else { 20 };
                 let mut methods_disassembled = 0;
+                let mut disasm_cap_hit = false;
                 let mut all_disasm = Vec::new();
                 let mut decompiled_methods = Vec::new();
 
@@ -1344,6 +1370,7 @@ fn handle_apk_command(
 
                     for m in &mut c.methods {
                         if methods_disassembled >= max_disasm_methods && !(*cfg || *decompile) {
+                            disasm_cap_hit = true;
                             break 'disasm_loop;
                         }
                         if let (Some(code_offset), Some(insns_size)) = (m.code_offset, m.insns_size) {
@@ -1390,6 +1417,12 @@ fn handle_apk_command(
                 }
                 if *decompile && !decompiled_methods.is_empty() {
                     analysis_result.decompiled = Some(decompiled_methods.join("\n\n"));
+                }
+                if *disasm || *smali {
+                    analysis_result.disassembled_methods = Some(methods_disassembled);
+                }
+                if disasm_cap_hit {
+                    analysis_result.truncated = true;
                 }
             }
 
@@ -1448,6 +1481,7 @@ fn handle_apk_command(
                     analysis_result.classes.clear();
                     analysis_result.classes_count = 0;
                     analysis_result.methods_count = 0;
+                    analysis_result.truncated = true;
                 }
             }
 
@@ -1464,6 +1498,18 @@ fn handle_apk_command(
             }
             analysis_result.classes_count = analysis_result.classes.len();
             analysis_result.methods_count = analysis_result.classes.iter().map(|c| c.methods.len()).sum();
+            // Additive Phase-1: signal when returned items are a subset of the
+            // pre-filter totals (class/method filters, pagination, summary).
+            if let Some(tc) = analysis_result.total_classes {
+                if analysis_result.classes.len() < tc {
+                    analysis_result.truncated = true;
+                }
+            }
+            if let Some(tm) = analysis_result.total_methods {
+                if analysis_result.methods_count < tm {
+                    analysis_result.truncated = true;
+                }
+            }
 
             // String pool pruning: avoid dumping the full string pool in non-compact mode unless --include-strings is explicitly specified
             if !*include_strings && analysis_result.strings_count > 100 {
@@ -1542,6 +1588,8 @@ fn handle_apk_command(
                         imported_symbols: Vec::new(),
                         symbols: Vec::new(),
                         register_natives_detected: false,
+                        jni_native_methods: Vec::new(),
+                        register_natives_call_sites: Vec::new(),
                         xrefs: None,
                     }
                 } else if library.is_some() || abi.is_some() {
@@ -1645,6 +1693,8 @@ fn handle_apk_command(
                             imported_symbols: Vec::new(),
                             symbols: Vec::new(),
                             register_natives_detected: false,
+                            jni_native_methods: Vec::new(),
+                            register_natives_call_sites: Vec::new(),
                             xrefs: None,
                         }
                     } else if analyses.len() == 1 {
@@ -1658,7 +1708,13 @@ fn handle_apk_command(
                             combined.needed_libraries.extend(other.needed_libraries);
                             combined.symbols.extend(other.symbols);
                             combined.register_natives_detected |= other.register_natives_detected;
+                            combined.jni_native_methods.extend(other.jni_native_methods);
+                            combined.register_natives_call_sites.extend(other.register_natives_call_sites);
                         }
+                        combined.jni_native_methods.sort_by(|a, b| a.method_name.cmp(&b.method_name).then(a.function_address.cmp(&b.function_address)));
+                        combined.jni_native_methods.dedup_by(|a, b| a.method_name == b.method_name && a.jni_signature == b.jni_signature && a.function_address == b.function_address);
+                        combined.register_natives_call_sites.sort_by_key(|c| c.call_address);
+                        combined.register_natives_call_sites.dedup_by(|a, b| a.call_address == b.call_address);
                         combined.jni_functions.sort_by(|a, b| a.name.cmp(&b.name));
                         combined.jni_functions.dedup_by(|a, b| a.name == b.name);
                         combined.exported_symbols.sort();
@@ -1731,6 +1787,8 @@ fn handle_apk_command(
             list,
             extract,
             dump,
+            arsc_strings,
+            arsc_strings_limit,
         } => {
             if !path.exists() {
                 return Err(AppError::FileNotFound(path.display().to_string()));
@@ -1743,11 +1801,13 @@ fn handle_apk_command(
             }
 
             let pkg = ApkPackage::open(path)?;
-            let resources_data = apk::analyze_apk_resources(
+            let resources_data = apk::analyze_apk_resources_opts(
                 &pkg,
                 *list,
                 extract.as_deref(),
                 dump.as_deref(),
+                *arsc_strings,
+                *arsc_strings_limit,
             )?;
 
             if compact_flag {
@@ -1779,6 +1839,27 @@ fn handle_apk_command(
                 resp.to_json(pretty).map_err(Into::into)
             } else {
                 let resp = ApiResponse::success(command_name, target_str, sig_info);
+                resp.to_json(pretty).map_err(Into::into)
+            }
+        }
+
+        ApkCommands::Analyze { path, verify } => {
+            if !path.exists() {
+                return Err(AppError::FileNotFound(path.display().to_string()));
+            }
+            if path.is_file() {
+                let meta = std::fs::metadata(path)?;
+                if meta.len() == 0 {
+                    return Err(AppError::ZeroByteFile(path.display().to_string()));
+                }
+            }
+            let report = apk::analyze_apk_path(path, *verify)?;
+            if compact_flag {
+                let comp = compact::CompactApkAnalyzeReport::from(&report);
+                let resp = make_compact_response(command_name, target_str, comp);
+                resp.to_json(pretty).map_err(Into::into)
+            } else {
+                let resp = ApiResponse::success(command_name, target_str, report);
                 resp.to_json(pretty).map_err(Into::into)
             }
         }

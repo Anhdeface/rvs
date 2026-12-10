@@ -78,6 +78,13 @@ pub struct DexBasicBlock {
     pub jump_target: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fail_target: Option<u64>,
+    /// Phase-5: block ids that dominate this block (including itself),
+    /// computed over reachable blocks only; empty when unreachable.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dominators: Vec<usize>,
+    /// Phase-5: true when some back-edge targets this block.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_loop_header: bool,
 }
 
 /// Complete Control Flow Graph representation for a Dalvik method.
@@ -88,6 +95,13 @@ pub struct DexMethodCfg {
     pub blocks: Vec<DexBasicBlock>,
     pub decision_gates: Vec<crate::agent::flow::BranchGateNode>,
     pub loop_count: usize,
+    /// Phase-5: back-edges as (source block id, target block id) pairs where
+    /// target dominates source; empty for acyclic methods.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub back_edges: Vec<(usize, usize)>,
+    /// Phase-5: block ids unreachable from the entry block.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreachable_blocks: Vec<usize>,
 }
 
 /// Cross-reference summary for a method, field, or string.
@@ -185,6 +199,27 @@ pub struct DexAnalysisResult {
     pub decompiled: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<DexSummary>,
+    /// Total classes in the source DEX(es) before any CLI filtering,
+    /// pagination, or `--summary` clearing. Additive Phase-1 field: the
+    /// legacy `classes_count`/`methods_count` keep their returned-items
+    /// semantics so existing consumers do not break.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_classes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_methods: Option<usize>,
+    /// True when the returned class/method lists were cut by filtering,
+    /// pagination, `--summary` clearing, or the unfiltered-disasm cap.
+    /// Additive Phase-1 field; omitted from JSON when false.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub truncated: bool,
+    /// Number of methods actually disassembled when a disasm cap applied.
+    /// Additive Phase-1 field; omitted unless the CLI disasm path ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disassembled_methods: Option<usize>,
+}
+
+pub(crate) fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// Disassembled Dalvik instruction representation.
@@ -1480,6 +1515,10 @@ pub fn parse_dex_bytes(bytes: &[u8], file_name: &str) -> Result<DexAnalysisResul
         smali: None,
         decompiled: None,
         summary: None,
+        total_classes: Some(classes_count),
+        total_methods: Some(total_methods_count),
+        truncated: false,
+        disassembled_methods: None,
     })
 }
 

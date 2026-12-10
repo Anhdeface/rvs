@@ -947,6 +947,8 @@ pub fn build_dalvik_cfg(method_name: &str, instructions: &[DalvikInstruction]) -
             blocks: Vec::new(),
             decision_gates: Vec::new(),
             loop_count: 0,
+            back_edges: Vec::new(),
+            unreachable_blocks: Vec::new(),
         };
     }
 
@@ -1078,6 +1080,8 @@ pub fn build_dalvik_cfg(method_name: &str, instructions: &[DalvikInstruction]) -
             predecessors: Vec::new(),
             jump_target,
             fail_target,
+            dominators: Vec::new(),
+            is_loop_header: false,
         });
     }
 
@@ -1091,6 +1095,87 @@ pub fn build_dalvik_cfg(method_name: &str, instructions: &[DalvikInstruction]) -
         }
     }
 
+    // Phase-5: reachability + iterative dominators (Cooper et al. simple
+    // algorithm) over the entry-rooted subgraph; back-edges are edges whose
+    // target dominates the source. Legacy `loop_count` (backward jumps by
+    // address) is retained unchanged for compatibility.
+    let n = blocks.len();
+    let mut reachable = vec![false; n];
+    if n > 0 {
+        let mut stack = vec![0usize];
+        reachable[0] = true;
+        while let Some(id) = stack.pop() {
+            for &s in &blocks[id].successors {
+                if s < n && !reachable[s] {
+                    reachable[s] = true;
+                    stack.push(s);
+                }
+            }
+        }
+    }
+    let unreachable_blocks: Vec<usize> = (0..n).filter(|&i| !reachable[i]).collect();
+    let reach_preds: Vec<Vec<usize>> = blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| {
+            if reachable[i] {
+                b.predecessors.iter().copied().filter(|&p| reachable[p]).collect()
+            } else {
+                Vec::new()
+            }
+        })
+        .collect();
+    let mut dom: Vec<std::collections::BTreeSet<usize>> = vec![std::collections::BTreeSet::new(); n];
+    if n > 0 && reachable[0] {
+        for i in 0..n {
+            if reachable[i] {
+                dom[i] = (0..n).filter(|&j| reachable[j]).collect();
+            }
+        }
+        dom[0] = [0].into_iter().collect();
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for i in 1..n {
+                if !reachable[i] || reach_preds[i].is_empty() {
+                    continue;
+                }
+                let mut inter: Option<std::collections::BTreeSet<usize>> = None;
+                for &p in &reach_preds[i] {
+                    inter = Some(match inter {
+                        None => dom[p].clone(),
+                        Some(cur) => cur.intersection(&dom[p]).copied().collect(),
+                    });
+                }
+                let mut new_dom = inter.unwrap_or_default();
+                new_dom.insert(i);
+                if new_dom != dom[i] {
+                    dom[i] = new_dom;
+                    changed = true;
+                }
+            }
+        }
+    }
+    let mut back_edges: Vec<(usize, usize)> = Vec::new();
+    for (src, b) in blocks.iter().enumerate() {
+        if !reachable[src] {
+            continue;
+        }
+        for &dst in &b.successors {
+            if dst < n && dom[src].contains(&dst) {
+                back_edges.push((src, dst));
+            }
+        }
+    }
+    let loop_headers: std::collections::HashSet<usize> =
+        back_edges.iter().map(|&(_, t)| t).collect();
+    for (i, b) in blocks.iter_mut().enumerate() {
+        if reachable[i] {
+            b.dominators = dom[i].iter().copied().collect();
+        }
+        b.is_loop_header = loop_headers.contains(&i);
+    }
+
     let total_blocks = blocks.len();
     DexMethodCfg {
         method_name: method_name.to_string(),
@@ -1098,6 +1183,8 @@ pub fn build_dalvik_cfg(method_name: &str, instructions: &[DalvikInstruction]) -
         blocks,
         decision_gates,
         loop_count,
+        back_edges,
+        unreachable_blocks,
     }
 }
 
@@ -1173,9 +1260,16 @@ pub fn decompile_dalvik_method_pure_rust(
         return out;
     }
 
-    out.push_str(&format!("    // Method {} (blocks: {}, loops: {})\n", method.name, cfg.total_blocks, cfg.loop_count));
+    out.push_str(&format!("    // Method {} (blocks: {}, loops: {}, back_edges: {}, unreachable: {})\n", method.name, cfg.total_blocks, cfg.loop_count, cfg.back_edges.len(), cfg.unreachable_blocks.len()));
 
     for block in &cfg.blocks {
+        if block.is_loop_header {
+            let sources: Vec<String> = cfg.back_edges.iter().filter(|(_, t)| *t == block.id).map(|(s, _)| format!("block_{}", s)).collect();
+            out.push_str(&format!("  // loop header (back-edge from {})\n", sources.join(", ")));
+        }
+        if cfg.unreachable_blocks.contains(&block.id) {
+            out.push_str("  // unreachable from entry\n");
+        }
         out.push_str(&format!("  block_{}:\n", block.id));
 
         for inst in &block.instructions {
@@ -1594,6 +1688,13 @@ mod tests {
         assert_eq!(cfg.loop_count, 1, "Back-edge to address 2 must be detected as a loop");
         assert_eq!(cfg.decision_gates.len(), 1);
         assert_eq!(cfg.decision_gates[0].gate_type.as_deref(), Some("greater_check"));
+        // Phase-5: dominator-based back-edge from loop-body block to header.
+        assert_eq!(cfg.back_edges.len(), 1, "exactly one dominator back-edge: {:?}", cfg.back_edges);
+        let (src, dst) = cfg.back_edges[0];
+        assert!(cfg.blocks[dst].dominators.contains(&dst), "loop header dominates itself");
+        assert!(cfg.blocks[src].dominators.contains(&dst), "loop header dominates back-edge source");
+        assert!(cfg.blocks[dst].is_loop_header);
+        assert!(cfg.unreachable_blocks.is_empty());
     }
 
     #[test]

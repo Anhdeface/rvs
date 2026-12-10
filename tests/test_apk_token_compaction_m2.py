@@ -11,7 +11,7 @@ Verifies:
 3. Neutral Binary Orchestrator:
    - Successfully handles pure-Java APKs (sample_no_so.apk) for functions, disasm, and decompile.
 4. Schema & Tool Count Invariants:
-   - All 50 canonical tool schemas validate cleanly and preserve backward compatibility.
+   - All 51 canonical tool schemas validate cleanly and preserve backward compatibility.
 5. Unpack Pipeline & Flag Forwarding:
    - RvsHarness.apk_unpack() functions autonomously.
    - All new Dalvik flags (cfg, xrefs, fields, annotations, summary, limit, offset, include_strings, smali) forward cleanly.
@@ -187,8 +187,8 @@ class TestApkTokenCompactionM2(unittest.TestCase):
             )
 
     def test_06_canonical_tool_count_and_schema_conformance(self):
-        """Verifies exactly 50 canonical tools exist and schemas validate across MCP, OpenAI, Anthropic, Gemini."""
-        self.assertEqual(len(CANONICAL_TOOLS), 50, "CANONICAL_TOOLS count must remain exactly 50")
+        """Verifies exactly 51 canonical tools exist and schemas validate across MCP, OpenAI, Anthropic, Gemini."""
+        self.assertEqual(len(CANONICAL_TOOLS), 51, "CANONICAL_TOOLS count must remain exactly 51")
 
         # Verify rvs_apk_dex properties in CANONICAL_TOOLS
         dex_tool = next(t for t in CANONICAL_TOOLS if t["name"] == "rvs_apk_dex")
@@ -213,7 +213,7 @@ class TestApkTokenCompactionM2(unittest.TestCase):
         # Verify exported schema formats
         for fmt in ("openai", "anthropic", "gemini", "mcp"):
             schemas = get_tool_schemas(fmt)
-            self.assertEqual(len(schemas), 50)
+            self.assertEqual(len(schemas), 51)
 
     def test_07_apk_unpack_helper_method(self):
         """Verifies RvsHarness.apk_unpack() produces unpacked directory structure."""

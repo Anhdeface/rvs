@@ -64,6 +64,13 @@ pub struct ApkResourcesData {
     pub dump_dir: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dumped_files_count: Option<usize>,
+    /// Phase-3 additive: ARSC string table (only when requested via --arsc-strings).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub arsc_strings: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arsc_strings_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arsc_strings_truncated: Option<bool>,
 }
 
 /// Normalizes an Android binary resource table (`resources.arsc`) buffer:
@@ -811,6 +818,18 @@ pub fn analyze_apk_resources(
     extract_target: Option<&str>,
     dump_path: Option<&Path>,
 ) -> Result<ApkResourcesData, AppError> {
+    analyze_apk_resources_opts(pkg, list_entries, extract_target, dump_path, false, 0)
+}
+
+/// Phase-3 extended variant: optionally include ARSC strings (capped).
+pub fn analyze_apk_resources_opts(
+    pkg: &ApkPackage,
+    list_entries: bool,
+    extract_target: Option<&str>,
+    dump_path: Option<&Path>,
+    include_arsc_strings: bool,
+    arsc_strings_limit: usize,
+) -> Result<ApkResourcesData, AppError> {
     let total_resources = pkg.resource_entries.len();
     let total_assets = pkg.asset_entries.len();
 
@@ -847,6 +866,20 @@ pub fn analyze_apk_resources(
         (None, None)
     };
 
+    let (arsc_strings, arsc_strings_count, arsc_strings_truncated) = if include_arsc_strings && has_arsc {
+        match pkg.read_entry("resources.arsc") {
+            Ok(bytes) => {
+                let all = extract_arsc_strings(&bytes);
+                let total = all.len();
+                let lim = if arsc_strings_limit == 0 { 500 } else { arsc_strings_limit.min(5000) };
+                let truncated = total > lim;
+                (all.into_iter().take(lim).collect::<Vec<_>>(), Some(total), Some(truncated))
+            }
+            Err(_) => (Vec::new(), Some(0), Some(false)),
+        }
+    } else {
+        (Vec::new(), None, None)
+    };
     Ok(ApkResourcesData {
         total_resources,
         total_assets,
@@ -856,6 +889,9 @@ pub fn analyze_apk_resources(
         extracted,
         dump_dir,
         dumped_files_count,
+        arsc_strings,
+        arsc_strings_count,
+        arsc_strings_truncated,
     })
 }
 

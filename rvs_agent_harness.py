@@ -80,7 +80,7 @@ IS_WINDOWS: bool = os.name == "nt"
 
 MCP_PROTOCOL_VERSION: str = "2024-11-05"
 SERVER_NAME: str = "rvs-mcp-server"
-SERVER_VERSION: str = "0.5.1"
+SERVER_VERSION: str = "0.5.2"
 
 # Regex for stripping ANSI escape codes
 ANSI_ESCAPE_RE = re.compile(r"\x1b(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
@@ -3095,6 +3095,13 @@ def prune_apk_resources(
         if limit is not None and limit >= 0:
             entries = entries[:limit]
         pruned["entries"] = entries
+    arsc_strings = pruned.get("arsc_strings")
+    if isinstance(arsc_strings, list):
+        if offset > 0:
+            arsc_strings = arsc_strings[offset:]
+        if limit is not None and limit >= 0:
+            arsc_strings = arsc_strings[:limit]
+        pruned["arsc_strings"] = arsc_strings
     return pruned
 
 
@@ -3106,6 +3113,17 @@ def prune_apk_signature(data: Dict[str, Any], mode: OutputMode, budget: Optional
     if budget is not None and budget < 300:
         pruned.pop("warnings", None)
         pruned.pop("verification_errors", None)
+    return pruned
+
+
+def prune_apk_analyze(data: Dict[str, Any], mode: OutputMode, budget: Optional[int] = None) -> Dict[str, Any]:
+    """Prune Phase-5 unified APK analyze report (keep risk + findings + langs)."""
+    if mode == "full" and budget is None:
+        return data
+    pruned = dict(data)
+    if budget is not None and budget < 500:
+        for key in ("manifest", "signature", "jni_cross_references", "warnings"):
+            pruned.pop(key, None)
     return pruned
 
 
@@ -3128,9 +3146,10 @@ def _apply_termination_guard(env: ApiResponseDict, budget: int) -> ApiResponseDi
         list_keys = [
             "blocks", "functions", "strings", "symbols", "decision_nodes", "gates",
             "callers", "callees", "data_refs", "xrefs", "modules", "classes",
-            "class_list", "entries", "perms", "permissions", "activities",
+            "class_list", "entries", "perms", "dangerous_perms", "exported_components", "warnings", "permissions", "activities",
             "services", "receivers", "providers", "jni", "exports", "imports",
             "signers", "certificates", "libraries", "dex", "langs",
+            "arsc_strings", "deep_links", "features",
         ]
 
         if budget <= 0:
@@ -3381,6 +3400,8 @@ def _transform_single_budget(
         transformed_data = prune_apk_so(raw_data, mode, limit=limit, offset=offset, budget=budget)
     elif "apk resources" in cmd or "apk res" in cmd:
         transformed_data = prune_apk_resources(raw_data, mode, limit=limit, offset=offset, budget=budget)
+    elif "apk analyze" in cmd:
+        transformed_data = prune_apk_analyze(raw_data, mode, budget=budget)
     elif "apk signature" in cmd or "apk sig" in cmd or "apk cert" in cmd:
         transformed_data = prune_apk_signature(raw_data, mode, budget=budget)
     elif "info" in cmd:
@@ -5119,6 +5140,17 @@ CANONICAL_TOOLS: List[Dict[str, Any]] = [
         "required": ["file"],
     },
     {
+        "name": "rvs_apk_analyze",
+        "description": "Phase-5 unified one-shot APK analysis: manifest posture, signature status, DEX summaries, native/JNI cross-references, framework detection (RN/Flutter/Unity/Unreal/Xamarin/Cordova/Kotlin) and derived security findings with an overall risk level.",
+        "properties": {
+            "file": {"type": "string", "description": "Path to the target APK archive, unpacked directory, or standalone DEX/SO file."},
+            "verify": {"type": "boolean", "description": "Cryptographically verify v2/v3 content digests. Defaults to false."},
+            "fields": {"type": "string", "description": "Optional comma-separated list of field names to retain in response data."},
+            "compact": {"type": "boolean", "description": "Emit token-optimized compact output. Defaults to true."},
+        },
+        "required": ["file"],
+    },
+    {
         "name": "rvs_apk_signature",
         "description": "Extract and verify APK signing details (v1 JAR signing, v2/v3 signature schemes, X.509 certificate subject, issuer, validity, and SHA-256 fingerprints).",
         "properties": {
@@ -6440,6 +6472,8 @@ class RvsHarness:
         res_type: Optional[str] = None,
         name: Optional[str] = None,
         dump: Union[bool, str, Path] = False,
+        arsc_strings: bool = False,
+        arsc_strings_limit: int = 500,
         compact: Optional[bool] = None,
         timeout: Optional[float] = None,
         budget: Optional[int] = None,
@@ -6487,6 +6521,8 @@ class RvsHarness:
                 dump_dir = tempfile.mkdtemp(prefix="rvs_res_dump_")
                 created_temp_dump = True
             args.extend(["--dump", dump_dir])
+        if arsc_strings:
+            args.extend(["--arsc-strings", "--arsc-strings-limit", str(arsc_strings_limit)])
 
         try:
             res = self.run(args, timeout=timeout, mode=mode, budget=budget)
@@ -6536,6 +6572,26 @@ class RvsHarness:
         eff_compact = compact if compact is not None else getattr(self, "default_compact", True)
         mode: OutputMode = "compact" if eff_compact else "full"
         args = ["apk", "signature", str(file)]
+        if verify:
+            args.append("--verify")
+        res = self.run(args, timeout=timeout, mode=mode, budget=budget)
+        if fields:
+            res = apply_field_filter(res, fields)
+        return res
+
+    def apk_analyze(
+        self,
+        file: Union[str, Path],
+        verify: bool = False,
+        compact: Optional[bool] = None,
+        timeout: Optional[float] = None,
+        budget: Optional[int] = None,
+        fields: Optional[Union[str, List[str]]] = None,
+    ) -> ApiResponseDict:
+        """Phase-5 unified APK analysis (manifest + signature + DEX + native/JNI + frameworks + security findings)."""
+        eff_compact = compact if compact is not None else getattr(self, "default_compact", True)
+        mode: OutputMode = "compact" if eff_compact else "full"
+        args = ["apk", "analyze", str(file)]
         if verify:
             args.append("--verify")
         res = self.run(args, timeout=timeout, mode=mode, budget=budget)
@@ -9365,6 +9421,17 @@ if (fopenPtr) {
                     res_type=arguments.get("type") or arguments.get("res_type"),
                     name=arguments.get("name"),
                     dump=dump_param,
+                    compact=compact,
+                    budget=budget,
+                    fields=arguments.get("fields"),
+                )
+
+            elif tool_name in ("rvs_apk_analyze", "apk_analyze"):
+                target_apk = file or arguments.get("path")
+                verify_param = coerce_bool_param(arguments.get("verify"), False, "verify")
+                return self.apk_analyze(
+                    file=target_apk,
+                    verify=verify_param,
                     compact=compact,
                     budget=budget,
                     fields=arguments.get("fields"),

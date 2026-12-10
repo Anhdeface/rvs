@@ -944,7 +944,7 @@ class TestReadmeUserFocusedVerification(unittest.TestCase):
     Validation of Requirement R4 and Milestone 3:
     - Written concisely (< 400 lines)
     - Strictly user-focused: Quick Installation, AI MCP configuration, CLI usage
-    - Supported Tooling Catalog listing all 50 canonical tools
+    - Supported Tooling Catalog listing all 51 canonical tools
     - Strictly ZERO internal architecture / system design explanations
     """
 
@@ -979,11 +979,11 @@ class TestReadmeUserFocusedVerification(unittest.TestCase):
                 f"Violation of R4: Internal architecture section '{section}' found in README.md",
             )
 
-    def test_02_readme_contains_all_50_canonical_tools(self):
+    def test_02_readme_contains_all_51_canonical_tools(self):
         """
-        Verify README.md Supported Tooling Catalog documents all 50 canonical tools by name.
+        Verify README.md Supported Tooling Catalog documents all 51 canonical tools by name.
         """
-        self.assertEqual(len(CANONICAL_TOOLS), 50, "Pre-condition: CANONICAL_TOOLS must have 50 tools")
+        self.assertEqual(len(CANONICAL_TOOLS), 51, "Pre-condition: CANONICAL_TOOLS must have 51 tools")
 
         missing_tools = []
         for tool in CANONICAL_TOOLS:

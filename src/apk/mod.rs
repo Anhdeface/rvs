@@ -3,6 +3,7 @@
 //! Provides dual-mode ingestion for raw `.apk` archives and pre-extracted directory trees,
 //! along with AXML binary / plain text AndroidManifest decoding, DEX discovery, and native `.so` library mapping.
 
+pub mod analyze;
 pub mod container;
 pub mod manifest;
 pub mod dex;
@@ -39,12 +40,13 @@ pub use dalvik::{
     DexResolver,
 };
 pub use native_so::{
-    analyze_jni_xrefs, analyze_jni_xrefs_batch, correlate_jni_methods, cross_reference_classes,
+    analyze_jni_xrefs, analyze_jni_xrefs_batch,     correlate_jni_methods, cross_reference_classes,
     cross_reference_jni_methods, parse_native_so_bytes, unmangle_jni_symbol,
-    JniFunction, JniMethodCrossReference, NativeLibraryAnalysis,
+    JniFunction, JniMethodCrossReference, JniNativeMethodRegistration, NativeLibraryAnalysis,
+    RegisterNativesCallSite,
 };
 pub use resources::{
-    analyze_apk_resources, dump_resources_and_assets, extract_arsc_strings,
+    analyze_apk_resources, analyze_apk_resources_opts, dump_resources_and_assets, extract_arsc_strings,
     extract_resource_or_asset, generate_strings_xml, list_resources_and_assets,
     parse_arsc_table, ApkResourcesData, ArscPackageInfo, ArscTypeSpecInfo,
     ExtractedResource, ResourceEntryInfo,
@@ -52,4 +54,7 @@ pub use resources::{
 pub use signature::{
     check_apk_signing_block, verify_apk_signature, ApkSignatureInfo, ApkSignerInfo,
     APK_SIG_BLOCK_MAGIC,
+};
+pub use analyze::{
+    analyze_apk_package, analyze_apk_path, ApkAnalyzeReport, ApkSecurityFinding, DexFileSummary,
 };

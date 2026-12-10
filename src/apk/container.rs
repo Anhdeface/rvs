@@ -699,10 +699,26 @@ impl ApkPackage {
     ///
     /// The returned evidence strings intentionally match the wording the
     /// individual detectors used to emit, so the public output is unchanged.
-    fn scan_dex_framework_markers(&self) -> (Option<(String, bool)>, Option<(String, bool)>) {
+    fn scan_dex_framework_markers(
+        &self,
+    ) -> (
+        Option<(String, bool)>,
+        Option<(String, bool)>,
+        Option<(String, bool)>,
+        Option<(String, bool)>,
+        Option<(String, bool)>,
+        Option<(String, bool)>,
+        Option<(String, bool)>,
+    ) {
         // (evidence, is_raw_signature_fallback)
         let mut rn: Option<(String, bool)> = None;
         let mut flutter: Option<(String, bool)> = None;
+        // Phase-5 additive markers, same single pass.
+        let mut unity: Option<(String, bool)> = None;
+        let mut unreal: Option<(String, bool)> = None;
+        let mut xamarin: Option<(String, bool)> = None;
+        let mut cordova: Option<(String, bool)> = None;
+        let mut kotlin: Option<(String, bool)> = None;
 
         for dex_entry in &self.dex_entries {
             if let Some(dex_res) = self.cached_dex_analysis(dex_entry) {
@@ -749,6 +765,51 @@ impl ApkPackage {
                         false,
                     ));
                 }
+                // Phase-5 framework markers (class descriptors are the
+                // strong signal; delimited package forms avoid false hits).
+                let markers: [(&[&str], &mut Option<(String, bool)>, &str, &str); 5] = [
+                    (
+                        &["Lcom/unity3d/", "com.unity3d.", "com/unity3d/"],
+                        &mut unity,
+                        "Unity (Unity3d) framework marker in DEX '{}': com.unity3d",
+                        "Unity",
+                    ),
+                    (
+                        &["Lcom/epicgames/ue4/", "Lcom/epicgames/unreal/", "com.epicgames.ue4.", "com/epicgames/ue4/"],
+                        &mut unreal,
+                        "Unreal Engine framework marker in DEX '{}': com.epicgames.ue4",
+                        "Unreal",
+                    ),
+                    (
+                        &["Lmono/android/", "mono.android.", "crc64", "Lxamarin/"],
+                        &mut xamarin,
+                        "Xamarin / .NET Android marker in DEX '{}': mono.android",
+                        "Xamarin",
+                    ),
+                    (
+                        &["Lorg/apache/cordova/", "org.apache.cordova.", "org/apache/cordova/"],
+                        &mut cordova,
+                        "Apache Cordova framework marker in DEX '{}': org.apache.cordova",
+                        "Cordova",
+                    ),
+                    (
+                        &["Lkotlin/", "kotlin.Metadata", "Lkotlinx/"],
+                        &mut kotlin,
+                        "Kotlin runtime marker in DEX '{}': kotlin",
+                        "Kotlin",
+                    ),
+                ];
+                for (pats, slot, fmt_reason, _label) in markers {
+                    if slot.is_none() {
+                        let hit = dex_res.classes.iter().any(|c| pats.iter().any(|p| c.name.contains(p)))
+                            || dex_res.strings.as_ref().is_some_and(|strs| {
+                                strs.iter().any(|s| pats.iter().any(|p| s.contains(p)))
+                            });
+                        if hit {
+                            *slot = Some((fmt_reason.replace("{}", &dex_entry.name), false));
+                        }
+                    }
+                }
             } else if let Ok(bytes) = self.read_entry(&dex_entry.name) {
                 // Unparseable DEX (or a smali tree): fall back to a raw byte
                 // scan for the framework markers.
@@ -778,15 +839,35 @@ impl ApkPackage {
                         true,
                     ));
                 }
+                // Phase-5 raw fallback markers (unparseable DEX / smali trees).
+                let raw_markers: [(&[&[u8]], &mut Option<(String, bool)>, &str); 5] = [
+                    (&[b"Lcom/unity3d/", b"com.unity3d.", b"com/unity3d/"], &mut unity, "Unity (Unity3d) signature found in DEX '{}': com.unity3d"),
+                    (&[b"Lcom/epicgames/ue4/", b"com.epicgames.ue4.", b"com/epicgames/ue4/"], &mut unreal, "Unreal Engine signature found in DEX '{}': com.epicgames.ue4"),
+                    (&[b"Lmono/android/", b"mono.android."], &mut xamarin, "Xamarin / .NET Android signature found in DEX '{}': mono.android"),
+                    (&[b"Lorg/apache/cordova/", b"org.apache.cordova.", b"org/apache/cordova/"], &mut cordova, "Apache Cordova signature found in DEX '{}': org.apache.cordova"),
+                    (&[b"Lkotlin/", b"kotlin.Metadata"], &mut kotlin, "Kotlin runtime signature found in DEX '{}': kotlin"),
+                ];
+                for (pats, slot, fmt_reason) in raw_markers {
+                    if slot.is_none() && pats.iter().any(|p| bytes.windows(p.len()).any(|w| w == *p)) {
+                        *slot = Some((fmt_reason.replace("{}", &dex_entry.name), true));
+                    }
+                }
             }
 
-            // Both frameworks have been located; no need to scan further.
-            if rn.is_some() && flutter.is_some() {
+            // All frameworks have been located; no need to scan further.
+            if rn.is_some()
+                && flutter.is_some()
+                && unity.is_some()
+                && unreal.is_some()
+                && xamarin.is_some()
+                && cordova.is_some()
+                && kotlin.is_some()
+            {
                 break;
             }
         }
 
-        (rn, flutter)
+        (rn, flutter, unity, unreal, xamarin, cordova, kotlin)
     }
 
     /// Detect programming languages and UI/runtime frameworks inside the APK package.
@@ -800,10 +881,11 @@ impl ApkPackage {
         let mut detections = Vec::new();
 
         // 1. Java Detection: requires Dalvik DEX bytecode (.dex files) or Smali directory structure
-        let has_real_dex = self
-            .dex_entries
-            .iter()
-            .any(|e| e.name.ends_with(".dex") || e.name.contains(".dex"));
+        // Phase-2: case-insensitive so `CLASSES.DEX` classifies consistently.
+        let has_real_dex = self.dex_entries.iter().any(|e| {
+            let lower = e.name.to_ascii_lowercase();
+            lower.ends_with(".dex") || lower.contains(".dex")
+        });
         let has_smali = self
             .dex_entries
             .iter()
@@ -815,7 +897,10 @@ impl ApkPackage {
                 let names: Vec<String> = self
                     .dex_entries
                     .iter()
-                    .filter(|e| e.name.ends_with(".dex") || e.name.contains(".dex"))
+                    .filter(|e| {
+                        let lower = e.name.to_ascii_lowercase();
+                        lower.ends_with(".dex") || lower.contains(".dex")
+                    })
                     .map(|e| e.name.clone())
                     .collect();
                 java_evidence.push(format!(
@@ -949,7 +1034,8 @@ impl ApkPackage {
         // DEX payloads. Both scans are performed in a single pass over the
         // DEX entries so the class list and string pool are walked once
         // instead of once per framework.
-        let (rn_dex_marker, flutter_dex_marker) = self.scan_dex_framework_markers();
+        let (rn_dex_marker, flutter_dex_marker, unity_marker, unreal_marker, xamarin_marker, cordova_marker, kotlin_marker) =
+            self.scan_dex_framework_markers();
         if let Some((evidence, _)) = rn_dex_marker {
             rn_evidence.push(evidence);
         }
@@ -1013,6 +1099,80 @@ impl ApkPackage {
                 language: "Flutter / Dart".to_string(),
                 confidence: "High".to_string(),
                 evidence: flutter_evidence,
+            });
+        }
+
+        // 5. Phase-5 frameworks: Unity / Unreal / Xamarin / Cordova / Kotlin.
+        // Native/asset filename signals are additive to the DEX markers from
+        // the shared single-pass scan above; neither alone fires on generic
+        // names (e.g. libunity.so only from an `assets/bin/Data` layout or
+        // the engine library set below).
+        let mut unity_evidence: Vec<String> = Vec::new();
+        let mut unreal_evidence: Vec<String> = Vec::new();
+        let mut xamarin_evidence: Vec<String> = Vec::new();
+        let mut cordova_evidence: Vec<String> = Vec::new();
+        for entries in self.native_libraries.values() {
+            for entry in entries {
+                let fname = Path::new(&entry.name)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&entry.name)
+                    .to_ascii_lowercase();
+                match fname.as_str() {
+                    "libunity.so" | "libmain.so" => {
+                        // libmain.so alone is ambiguous (many shells ship it);
+                        // require it to sit beside the Unity player marker.
+                        if fname == "libunity.so" || unity_marker.is_some() {
+                            unity_evidence.push(format!("Unity engine library marker: {}", entry.name));
+                        }
+                    }
+                    "libue4.so" | "libunreal.so" => {
+                        unreal_evidence.push(format!("Unreal Engine library marker: {}", entry.name));
+                    }
+                    "libmonosgen-2.0.so" | "libmono-native.so" | "libxamarin.so" => {
+                        xamarin_evidence.push(format!("Xamarin / Mono runtime library marker: {}", entry.name));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for entry in &self.asset_entries {
+            let norm = entry.name.replace('\\', "/").to_ascii_lowercase();
+            if norm.contains("assets/bin/data/") || norm.ends_with("globalgamemanagers") || norm.ends_with("level0") {
+                unity_evidence.push(format!("Unity asset marker: {}", entry.name));
+            }
+            if norm.contains("ue4commandline") || norm.ends_with(".pak") && norm.contains("unreal") {
+                unreal_evidence.push(format!("Unreal asset marker: {}", entry.name));
+            }
+            if norm == "assets/www/index.html" || norm == "assets/www/cordova.js" || norm.contains("/www/cordova.js") {
+                cordova_evidence.push(format!("Cordova web asset marker: {}", entry.name));
+            }
+            if norm.ends_with(".dll.config") || norm.contains("assemblies/") && norm.ends_with(".dll") {
+                xamarin_evidence.push(format!("Xamarin managed assembly marker: {}", entry.name));
+            }
+        }
+        if let Some((e, _)) = unity_marker { unity_evidence.push(e); }
+        if let Some((e, _)) = unreal_marker { unreal_evidence.push(e); }
+        if let Some((e, _)) = xamarin_marker { xamarin_evidence.push(e); }
+        if let Some((e, _)) = cordova_marker { cordova_evidence.push(e); }
+        let push_fw = |detections: &mut Vec<LanguageDetection>, language: &str, evidence: Vec<String>| {
+            if !evidence.is_empty() {
+                detections.push(LanguageDetection {
+                    language: language.to_string(),
+                    confidence: "High".to_string(),
+                    evidence,
+                });
+            }
+        };
+        push_fw(&mut detections, "Unity", unity_evidence);
+        push_fw(&mut detections, "Unreal Engine", unreal_evidence);
+        push_fw(&mut detections, "Xamarin / .NET", xamarin_evidence);
+        push_fw(&mut detections, "Apache Cordova", cordova_evidence);
+        if let Some((e, _)) = kotlin_marker {
+            detections.push(LanguageDetection {
+                language: "Kotlin".to_string(),
+                confidence: "High".to_string(),
+                evidence: vec![e],
             });
         }
 
@@ -1699,15 +1859,13 @@ impl ApkPackage {
     fn open_archive(path: &Path) -> Result<Self, AppError> {
         let file = std::fs::File::open(path)?;
         match zip::ZipArchive::new(file) {
-            Ok(archive) => {
-                match Self::open_archive_from_reader(archive, path, None) {
-                    Ok(pkg) => Ok(pkg),
-                    Err(AppError::InvalidBinary(ref msg)) if is_password_or_unsupported_error(msg) => {
-                        Self::open_archive_normalized(path)
-                    }
-                    Err(e) => Err(e),
+            Ok(archive) => match Self::open_archive_from_reader(archive, path, None, 0) {
+                Ok(pkg) => Ok(pkg),
+                Err(AppError::InvalidBinary(ref msg)) if is_password_or_unsupported_error(msg) => {
+                    Self::open_archive_normalized(path)
                 }
-            }
+                Err(e) => Err(e),
+            },
             Err(zip::result::ZipError::UnsupportedArchive(_)) => {
                 Self::open_archive_normalized(path)
             }
@@ -1729,13 +1887,14 @@ impl ApkPackage {
                 e
             ))
         })?;
-        Self::open_archive_from_reader(archive, path, Some(normalized))
+        Self::open_archive_from_reader(archive, path, Some(normalized), 0)
     }
 
     fn open_archive_from_reader<R: Read + Seek>(
         mut archive: zip::ZipArchive<R>,
         path: &Path,
         normalized_data: Option<Vec<u8>>,
+        depth: usize,
     ) -> Result<Self, AppError> {
         let mut manifest_data = None;
         let mut is_manifest_binary = false;
@@ -1743,6 +1902,7 @@ impl ApkPackage {
         let mut native_libraries: HashMap<String, Vec<ApkEntry>> = HashMap::new();
         let mut asset_entries = Vec::new();
         let mut resource_entries = Vec::new();
+        let mut nested_apk: Option<String> = None;
 
         for i in 0..archive.len() {
             let mut entry = archive.by_index(i).map_err(|e| {
@@ -1758,58 +1918,131 @@ impl ApkPackage {
                 continue;
             }
             let size = entry.size();
+            let lower_name = sanitized_name.to_ascii_lowercase();
+            if nested_apk.is_none()
+                && (lower_name.ends_with(".apk")
+                    || lower_name.ends_with(".xapk")
+                    || lower_name.ends_with(".apks"))
+            {
+                nested_apk = Some(sanitized_name.clone());
+            }
 
-            if sanitized_name == "AndroidManifest.xml" {
-                let mut data = Vec::with_capacity(size as usize);
-                entry.read_to_end(&mut data).map_err(|e| {
-                    AppError::InvalidBinary(format!(
-                        "Failed to read AndroidManifest.xml: {}",
-                        e
-                    ))
-                })?;
-                is_manifest_binary = is_binary_axml(&data);
-                manifest_data = Some(data);
-            } else if sanitized_name.ends_with(".dex") {
-                dex_entries.push(ApkEntry {
-                    name: sanitized_name,
-                    size,
-                    path: None,
-                });
-            } else if sanitized_name.starts_with("lib/") {
-                let mut abi = extract_abi_from_path(&sanitized_name);
-                if abi == "unknown" {
-                    let mut data = Vec::with_capacity(size.min(1024) as usize);
-                    if std::io::Read::by_ref(&mut entry).take(1024).read_to_end(&mut data).is_ok() {
-                        if let Some(detected) = detect_elf_abi(&data) {
-                            if detected != "unknown" {
-                                abi = detected;
-                            }
-                        }
+            match classify_entry(&sanitized_name) {
+                EntryKind::Manifest => {
+                    if manifest_data.is_none() {
+                        let mut data = Vec::with_capacity(size as usize);
+                        entry.read_to_end(&mut data).map_err(|e| {
+                            AppError::InvalidBinary(format!(
+                                "Failed to read AndroidManifest.xml: {}",
+                                e
+                            ))
+                        })?;
+                        is_manifest_binary = is_binary_axml(&data);
+                        manifest_data = Some(data);
                     }
                 }
-                native_libraries
-                    .entry(abi)
-                    .or_default()
-                    .push(ApkEntry {
+                EntryKind::Dex => {
+                    dex_entries.push(ApkEntry {
                         name: sanitized_name,
                         size,
                         path: None,
                     });
-            } else if sanitized_name.starts_with("assets/") {
-                asset_entries.push(ApkEntry {
-                    name: sanitized_name,
-                    size,
-                    path: None,
-                });
-            } else if sanitized_name == "resources.arsc"
-                || sanitized_name.starts_with("res/")
-                || sanitized_name.starts_with("r/")
-            {
-                resource_entries.push(ApkEntry {
-                    name: sanitized_name,
-                    size,
-                    path: None,
-                });
+                }
+                EntryKind::Native => {
+                    let mut abi = extract_abi_from_path(&sanitized_name);
+                    if abi == "unknown" {
+                        let mut data = Vec::with_capacity(size.min(1024) as usize);
+                        if std::io::Read::by_ref(&mut entry).take(1024).read_to_end(&mut data).is_ok() {
+                            if let Some(detected) = detect_elf_abi(&data) {
+                                abi = detected;
+                            }
+                        }
+                    }
+                    native_libraries
+                        .entry(abi)
+                        .or_default()
+                        .push(ApkEntry {
+                            name: sanitized_name,
+                            size,
+                            path: None,
+                        });
+                }
+                EntryKind::Asset => {
+                    asset_entries.push(ApkEntry {
+                        name: sanitized_name,
+                        size,
+                        path: None,
+                    });
+                }
+                EntryKind::Resource => {
+                    resource_entries.push(ApkEntry {
+                        name: sanitized_name,
+                        size,
+                        path: None,
+                    });
+                }
+                EntryKind::Other => {
+                    // Phase-2: a `.so` outside `lib/` (e.g. at archive root)
+                    // counts as native only when its header is really ELF.
+                    if lower_name.ends_with(".so") {
+                        let mut data = Vec::with_capacity(size.min(1024) as usize);
+                        let is_elf = std::io::Read::by_ref(&mut entry)
+                            .take(1024)
+                            .read_to_end(&mut data)
+                            .is_ok()
+                            && detect_elf_abi(&data).is_some();
+                        if is_elf {
+                            let abi = detect_elf_abi(&data).unwrap();
+                            native_libraries
+                                .entry(abi)
+                                .or_default()
+                                .push(ApkEntry {
+                                    name: sanitized_name,
+                                    size,
+                                    path: None,
+                                });
+                        }
+                    }
+                }
+            }
+        }
+
+        // Phase-2: unwrap one nested APK (XAPK/APKS-style wrapper) when the
+        // outer archive carries no Android artifacts of its own. Depth is
+        // capped at 2 and the inner bytes become the backing store, so
+        // `read_entry` keeps working without a new source variant.
+        if depth < 2
+            && manifest_data.is_none()
+            && dex_entries.is_empty()
+            && native_libraries.is_empty()
+        {
+            if let Some(candidate) = nested_apk {
+                let inner_bytes = archive
+                    .by_name(&candidate)
+                    .ok()
+                    .and_then(|mut e| {
+                        let mut buf = Vec::with_capacity(e.size() as usize);
+                        e.read_to_end(&mut buf).ok().map(|_| buf)
+                    });
+                if let Some(bytes) = inner_bytes {
+                    if let Ok(inner_archive) =
+                        zip::ZipArchive::new(std::io::Cursor::new(bytes.clone()))
+                    {
+                        if let Ok(inner) = Self::open_archive_from_reader(
+                            inner_archive,
+                            path,
+                            Some(bytes),
+                            depth + 1,
+                        ) {
+                            if inner.manifest_data.is_some()
+                                || !inner.dex_entries.is_empty()
+                                || !inner.native_libraries.is_empty()
+                            {
+                                return Ok(inner);
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -1845,7 +2078,9 @@ impl ApkPackage {
         let mut asset_entries = Vec::new();
         let mut resource_entries = Vec::new();
 
-        // Check for AndroidManifest.xml: prefer root AndroidManifest.xml
+        // Manifest: prefer exact root file first (legacy behaviour), then
+        // fall back to any classifier-matched manifest (case-insensitive /
+        // module-prefixed) in walk order.
         let root_manifest = path.join("AndroidManifest.xml");
         if root_manifest.is_file() {
             let data = std::fs::read(&root_manifest)?;
@@ -1853,7 +2088,13 @@ impl ApkPackage {
             manifest_data = Some(data);
         } else {
             for file_path in &all_files {
-                if file_path.file_name().and_then(|s| s.to_str()) == Some("AndroidManifest.xml") {
+                let rel0 = file_path
+                    .strip_prefix(path)
+                    .unwrap_or(file_path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let sanitized0 = sanitize_archive_entry_path(&rel0);
+                if classify_entry(&sanitized0) == EntryKind::Manifest {
                     let data = std::fs::read(file_path)?;
                     is_manifest_binary = is_binary_axml(&data);
                     manifest_data = Some(data);
@@ -1875,48 +2116,32 @@ impl ApkPackage {
                 continue;
             }
 
-            let ext = file_path
-                .extension()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-
-            if sanitized_rel.ends_with(".dex") || ext == "dex" {
-                dex_entries.push(ApkEntry {
-                    name: sanitized_rel,
-                    size,
-                    path: Some(file_path.clone()),
-                });
-            } else if sanitized_rel.starts_with("lib/") {
-                let mut abi = extract_abi_from_path(&sanitized_rel);
-                if abi == "unknown" {
-                    if let Some(detected) = detect_elf_abi_from_file(file_path) {
-                        abi = detected;
+            let entry = ApkEntry {
+                name: sanitized_rel.clone(),
+                size,
+                path: Some(file_path.clone()),
+            };
+            match classify_entry(&sanitized_rel) {
+                EntryKind::Dex => dex_entries.push(entry),
+                EntryKind::Native => {
+                    let mut abi = extract_abi_from_path(&sanitized_rel);
+                    if abi == "unknown" {
+                        if let Some(detected) = elf_abi_from_file_header(file_path) {
+                            abi = detected;
+                        }
+                    }
+                    native_libraries.entry(abi).or_default().push(entry);
+                }
+                EntryKind::Asset => asset_entries.push(entry),
+                EntryKind::Resource => resource_entries.push(entry),
+                EntryKind::Manifest | EntryKind::Other => {
+                    // Phase-2: `.so` outside `lib/` counts only with ELF header.
+                    if sanitized_rel.to_ascii_lowercase().ends_with(".so") {
+                        if let Some(abi) = elf_abi_from_file_header(file_path) {
+                            native_libraries.entry(abi).or_default().push(entry);
+                        }
                     }
                 }
-                native_libraries
-                    .entry(abi)
-                    .or_default()
-                    .push(ApkEntry {
-                        name: sanitized_rel,
-                        size,
-                        path: Some(file_path.clone()),
-                    });
-            } else if sanitized_rel.starts_with("assets/") {
-                asset_entries.push(ApkEntry {
-                    name: sanitized_rel,
-                    size,
-                    path: Some(file_path.clone()),
-                });
-            } else if sanitized_rel == "resources.arsc"
-                || sanitized_rel.starts_with("res/")
-                || sanitized_rel.starts_with("r/")
-            {
-                resource_entries.push(ApkEntry {
-                    name: sanitized_rel,
-                    size,
-                    path: Some(file_path.clone()),
-                });
             }
         }
 
@@ -2328,14 +2553,67 @@ fn collect_files_recursive_inner(
     Ok(())
 }
 
+/// Phase-2: entry kind classification shared by archive and directory ingestion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EntryKind {
+    Manifest,
+    Dex,
+    Native,
+    Asset,
+    Resource,
+    Other,
+}
+
+/// Strip a leading AAB/split module prefix (`base/`, `split*/`) for classification only.
+/// The stored `ApkEntry.name` keeps the original path so `read_entry` is unchanged.
+fn effective_entry_path(name: &str) -> String {
+    let parts: Vec<&str> = name.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.len() > 1 {
+        let first_lower = parts[0].to_ascii_lowercase();
+        if first_lower == "base" || first_lower.starts_with("split") {
+            return parts[1..].join("/");
+        }
+    }
+    name.trim_start_matches('/').to_string()
+}
+
+fn classify_entry(name: &str) -> EntryKind {
+    let eff = effective_entry_path(name);
+    let lower = eff.to_ascii_lowercase();
+    let base = lower.rsplit('/').next().unwrap_or(&lower);
+    if base == "androidmanifest.xml" {
+        EntryKind::Manifest
+    } else if lower.ends_with(".dex") {
+        EntryKind::Dex
+    } else if lower.split('/').any(|p| p == "lib") {
+        EntryKind::Native
+    } else if lower.starts_with("assets/") {
+        EntryKind::Asset
+    } else if lower == "resources.arsc" || lower.starts_with("res/") || lower.starts_with("r/") {
+        EntryKind::Resource
+    } else {
+        EntryKind::Other
+    }
+}
+
+fn elf_abi_from_file_header(path: &Path) -> Option<String> {
+    use std::io::Read as _;
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut buf = [0u8; 1024];
+    let n = f.read(&mut buf).ok()?;
+    detect_elf_abi(&buf[..n])
+}
+
 /// Extract ABI architecture name from an archive or relative file path (e.g. "lib/arm64-v8a/libfoo.so").
 fn extract_abi_from_path(name: &str) -> String {
     let normalized = name.replace('\\', "/");
     let parts: Vec<&str> = normalized.split('/').collect();
 
-    // Pattern: lib/<abi>/...
-    if parts.len() >= 2 && parts[0] == "lib" {
-        return parts[1].to_string();
+    // Pattern: [module/]lib/<abi>/... (case-insensitive "lib" segment)
+    for w in parts.windows(2) {
+        if w[0].eq_ignore_ascii_case("lib") {
+            return w[1].to_string();
+        }
     }
 
     // Direct folder: <abi>/...
@@ -2596,6 +2874,10 @@ pub fn parse_smali_directory(dir: &Path) -> Result<super::dex::DexAnalysisResult
         smali: None,
         decompiled: None,
         summary: None,
+        total_classes: Some(classes_count),
+        total_methods: Some(methods_count),
+        truncated: false,
+        disassembled_methods: None,
     })
 }
 
@@ -3232,6 +3514,76 @@ mod tests {
         assert!(names.contains(&"Java"));
         assert!(!names.contains(&"React Native"), "Undelimited package name must not trigger React Native");
         assert!(!names.contains(&"Flutter / Dart"), "Undelimited package name must not trigger Flutter / Dart");
+    }
+
+    #[test]
+    fn test_detect_languages_phase5_frameworks() {
+        // Unity (engine so + Data assets), Unreal (libue4.so), Xamarin
+        // (mono so), Cordova (www assets), Kotlin (kotlin.* DEX marker).
+        let dir = tempdir().unwrap();
+        let apk_path = dir.path().join("phase5_frameworks.apk");
+        {
+            let file = std::fs::File::create(&apk_path).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let opt = zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            zip.start_file("AndroidManifest.xml", opt).unwrap();
+            zip.write_all(b"<manifest package=\"com.test.phase5\" />").unwrap();
+            zip.start_file("classes.dex", opt).unwrap();
+            zip.write_all(b"dex\n035\0Lcom/unity3d/player/UnityPlayerActivity; Lkotlin/Metadata; mono.android.Runtime;").unwrap();
+            zip.start_file("lib/arm64-v8a/libunity.so", opt).unwrap();
+            zip.write_all(b"\x7fELFunity").unwrap();
+            zip.start_file("assets/bin/Data/globalgamemanagers", opt).unwrap();
+            zip.write_all(b"unity-data").unwrap();
+            zip.start_file("lib/arm64-v8a/libue4.so", opt).unwrap();
+            zip.write_all(b"\x7fELFunreal").unwrap();
+            zip.start_file("lib/arm64-v8a/libmonosgen-2.0.so", opt).unwrap();
+            zip.write_all(b"\x7fELFmono").unwrap();
+            zip.start_file("assets/www/index.html", opt).unwrap();
+            zip.write_all(b"<html>cordova</html>").unwrap();
+            zip.finish().unwrap();
+        }
+        let pkg = ApkPackage::open(&apk_path).expect("open phase5 frameworks apk");
+        let langs = pkg.detect_languages();
+        let names: Vec<&str> = langs.iter().map(|l| l.language.as_str()).collect();
+        assert!(names.contains(&"Unity"), "langs: {names:?}");
+        assert!(names.contains(&"Unreal Engine"), "langs: {names:?}");
+        assert!(names.contains(&"Xamarin / .NET"), "langs: {names:?}");
+        assert!(names.contains(&"Apache Cordova"), "langs: {names:?}");
+        assert!(names.contains(&"Kotlin"), "langs: {names:?}");
+        let kotlin = langs.iter().find(|l| l.language == "Kotlin").unwrap();
+        assert_eq!(kotlin.confidence, "High");
+        assert!(kotlin.evidence.iter().any(|e| e.contains("kotlin")));
+    }
+
+    #[test]
+    fn test_detect_languages_phase5_no_false_positives() {
+        // Generic names from non-framework apps must not fire new detectors:
+        // libmain.so alone, a plain .pak, a non-Cordova www page.
+        let dir = tempdir().unwrap();
+        let apk_path = dir.path().join("phase5_negative.apk");
+        {
+            let file = std::fs::File::create(&apk_path).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let opt = zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            zip.start_file("AndroidManifest.xml", opt).unwrap();
+            zip.write_all(b"<manifest package=\"com.test.neg\" />").unwrap();
+            zip.start_file("classes.dex", opt).unwrap();
+            zip.write_all(b"dex\n035\0com.example.unityguide.kotlinstories").unwrap();
+            zip.start_file("lib/arm64-v8a/libmain.so", opt).unwrap();
+            zip.write_all(b"\x7fELFmain").unwrap();
+            zip.start_file("assets/pack.pak", opt).unwrap();
+            zip.write_all(b"pak").unwrap();
+            zip.start_file("assets/www/help.html", opt).unwrap();
+            zip.write_all(b"<html>help</html>").unwrap();
+            zip.finish().unwrap();
+        }
+        let pkg = ApkPackage::open(&apk_path).expect("open phase5 negative apk");
+        let langs = pkg.detect_languages();
+        let names: Vec<&str> = langs.iter().map(|l| l.language.as_str()).collect();
+        assert!(!names.contains(&"Unity"), "langs: {names:?}");
+        assert!(!names.contains(&"Unreal Engine"), "langs: {names:?}");
+        assert!(!names.contains(&"Apache Cordova"), "langs: {names:?}");
+        assert!(!names.contains(&"Kotlin"), "undelimited kotlin substring must not fire, langs: {names:?}");
     }
 
     // =========================================================================

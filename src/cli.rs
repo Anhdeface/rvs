@@ -240,6 +240,14 @@ pub enum ApkCommands {
         /// Dump all resources and assets to an output directory
         #[arg(short, long)]
         dump: Option<PathBuf>,
+
+        /// Include ARSC string table key/value pairs (capped, see --arsc-strings-limit)
+        #[arg(long = "arsc-strings")]
+        arsc_strings: bool,
+
+        /// Max ARSC strings to return when --arsc-strings is set (default 500, max 5000)
+        #[arg(long = "arsc-strings-limit", default_value_t = 500)]
+        arsc_strings_limit: usize,
     },
 
     /// APK signature and X.509 certificate verification (v1 JAR and v2/v3 APK Signing Block).
@@ -249,6 +257,16 @@ pub enum ApkCommands {
         path: PathBuf,
 
         /// Perform cryptographic and date verification on certificates
+        #[arg(long)]
+        verify: bool,
+    },
+
+    /// Unified one-shot analysis: manifest + signature + DEX summaries + native/JNI cross-references + framework detection + security findings.
+    Analyze {
+        /// Path to APK file, unpacked directory, or standalone DEX/SO file
+        path: PathBuf,
+
+        /// Cryptographically verify v2/v3 content digests in the report
         #[arg(long)]
         verify: bool,
     },
@@ -1302,7 +1320,7 @@ mod tests {
         let cli_res = Cli::try_parse_from([
             "rvs", "apk", "resources", "app.apk", "--list", "--extract", "assets/config.json", "--dump", "out_dir",
         ]).unwrap();
-        if let Commands::Apk(ApkCommands::Resources { path, list, extract, dump }) = cli_res.command {
+        if let Commands::Apk(ApkCommands::Resources { path, list, extract, dump, arsc_strings: _, arsc_strings_limit: _ }) = cli_res.command {
             assert_eq!(path, PathBuf::from("app.apk"));
             assert!(list);
             assert_eq!(extract.as_deref(), Some("assets/config.json"));
@@ -1320,6 +1338,17 @@ mod tests {
             assert!(verify);
         } else {
             panic!("Expected ApkCommands::Signature");
+        }
+
+        // analyze (Phase-5 unified report)
+        let cli_analyze = Cli::try_parse_from([
+            "rvs", "apk", "analyze", "app.apk", "--verify",
+        ]).unwrap();
+        if let Commands::Apk(ApkCommands::Analyze { path, verify }) = cli_analyze.command {
+            assert_eq!(path, PathBuf::from("app.apk"));
+            assert!(verify);
+        } else {
+            panic!("Expected ApkCommands::Analyze");
         }
 
         // so

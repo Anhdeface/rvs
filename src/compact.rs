@@ -1419,7 +1419,16 @@ pub struct ApkInspectData {
     pub native_libraries: std::collections::HashMap<String, Vec<String>>,
     #[serde(default)]
     pub languages: Vec<crate::apk::container::LanguageDetection>,
+    /// Additive Phase-1 diagnostics (e.g. archive with no Android artifacts).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub total_resources: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub total_assets: usize,
 }
+
+fn is_zero_usize(v: &usize) -> bool { *v == 0 }
 
 /// Compact representation of APK inspection data.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1437,6 +1446,12 @@ pub struct CompactApkInspectData {
     pub so: BTreeMap<String, Vec<String>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub langs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub res_cnt: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub asset_cnt: usize,
 }
 
 impl From<&ApkInspectData> for CompactApkInspectData {
@@ -1456,6 +1471,9 @@ impl From<&ApkInspectData> for CompactApkInspectData {
             dex: src.dex_files.clone(),
             so,
             langs,
+            warnings: src.warnings.clone(),
+            res_cnt: src.total_resources,
+            asset_cnt: src.total_assets,
         }
     }
 }
@@ -1490,6 +1508,15 @@ impl From<&crate::apk::container::ApkPackage> for ApkInspectData {
 
         let languages = pkg.detect_languages();
 
+        let warnings = if manifest.is_none()
+            && pkg.manifest_data.is_none()
+            && pkg.dex_entries.is_empty()
+            && pkg.native_libraries.is_empty()
+        {
+            vec!["Archive contains no Android artifacts (AndroidManifest.xml, DEX, or native libraries)".to_string()]
+        } else {
+            Vec::new()
+        };
         Self {
             source_type,
             package_name,
@@ -1500,6 +1527,9 @@ impl From<&crate::apk::container::ApkPackage> for ApkInspectData {
             dex_files,
             native_libraries,
             languages,
+            warnings,
+            total_resources: pkg.resource_entries.len(),
+            total_assets: pkg.asset_entries.len(),
         }
     }
 }
@@ -1536,6 +1566,27 @@ pub struct CompactManifestInfo {
     pub providers: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub raw_xml: Option<String>,
+    /// Additive Phase-1: dangerous permissions (subset of `perms`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dangerous_perms: Vec<String>,
+    /// Additive Phase-1: components exported=true as "type:name" strings.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exported_components: Vec<String>,
+    // Phase-3 additive security summary (omitted when absent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compile_sdk: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_backup: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleartext: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net_sec_config: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deep_links: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queries_packages: Option<Vec<String>>,
 }
 
 impl From<&ManifestInfo> for CompactManifestInfo {
@@ -1553,6 +1604,20 @@ impl From<&ManifestInfo> for CompactManifestInfo {
             receivers: m.receivers.clone(),
             providers: m.providers.clone(),
             raw_xml: m.raw_xml.clone(),
+            dangerous_perms: m.dangerous_permissions.clone(),
+            exported_components: m
+                .components
+                .iter()
+                .filter(|c| c.exported)
+                .map(|c| format!("{}:{}", c.component_type, c.name))
+                .collect(),
+            compile_sdk: m.compile_sdk_version,
+            allow_backup: m.allow_backup,
+            cleartext: m.uses_cleartext_traffic,
+            net_sec_config: m.network_security_config.clone(),
+            deep_links: m.deep_link_schemes.clone(),
+            features: m.features.clone(),
+            queries_packages: m.queries.as_ref().map(|q| q.packages.clone()),
         }
     }
 }
@@ -1592,6 +1657,12 @@ pub struct CompactDexMethodCfg {
     pub gates: usize,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub decision_gates: Vec<crate::agent::flow::BranchGateNode>,
+    /// Phase-5: dominator back-edges (source, target) block ids.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub back_edges: Vec<(usize, usize)>,
+    /// Phase-5: unreachable block ids.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreachable: Vec<usize>,
 }
 
 /// Compact representation of DEX method summary.
@@ -1654,6 +1725,15 @@ pub struct CompactDexAnalysisResult {
     pub decompiled: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<crate::apk::dex::DexSummary>,
+    /// Additive Phase-1 totals before filtering/pagination/summary-clearing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_classes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_methods: Option<usize>,
+    #[serde(default, skip_serializing_if = "crate::apk::dex::is_false")]
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disassembled_methods: Option<usize>,
 }
 
 impl From<&DexAnalysisResult> for CompactDexAnalysisResult {
@@ -1671,6 +1751,8 @@ impl From<&DexAnalysisResult> for CompactDexAnalysisResult {
                             loops: cfg.loop_count,
                             gates: cfg.decision_gates.len(),
                             decision_gates: cfg.decision_gates.clone(),
+                            back_edges: cfg.back_edges.clone(),
+                            unreachable: cfg.unreachable_blocks.clone(),
                         });
                         let compact_annots = m
                             .annotations
@@ -1741,6 +1823,10 @@ impl From<&DexAnalysisResult> for CompactDexAnalysisResult {
             smali: d.smali.clone(),
             decompiled: d.decompiled.clone(),
             summary: d.summary.clone(),
+            total_classes: d.total_classes,
+            total_methods: d.total_methods,
+            truncated: d.truncated,
+            disassembled_methods: d.disassembled_methods,
         }
     }
 }
@@ -1785,8 +1871,22 @@ pub struct CompactNativeLibraryAnalysis {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub imports: Vec<String>,
     pub reg_natives: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jni_native_methods: Vec<CompactJniNativeMethod>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reg_call_sites: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub xrefs: Option<std::collections::BTreeMap<String, crate::analysis::xrefs::XrefsResponse>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CompactJniNativeMethod {
+    pub name: String,
+    pub sig: String,
+    pub fn_addr: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fn_sym: Option<String>,
+    pub conf: String,
 }
 
 impl From<&NativeLibraryAnalysis> for CompactNativeLibraryAnalysis {
@@ -1818,6 +1918,20 @@ impl From<&NativeLibraryAnalysis> for CompactNativeLibraryAnalysis {
             exports: n.exported_symbols.clone(),
             imports: n.imported_symbols.clone(),
             reg_natives: n.register_natives_detected,
+            jni_native_methods: n.jni_native_methods.iter().map(|r| CompactJniNativeMethod {
+                name: r.method_name.clone(),
+                sig: r.jni_signature.clone(),
+                fn_addr: format!("0x{:x}", r.function_address),
+                fn_sym: r.function_symbol.clone(),
+                conf: r.confidence.clone(),
+            }).collect(),
+            reg_call_sites: n.register_natives_call_sites.iter().map(|c| {
+                match &c.caller_symbol {
+                    Some(s) if c.in_jni_onload => format!("{}@0x{:x} (JNI_OnLoad)", s, c.call_address),
+                    Some(s) => format!("{}@0x{:x}", s, c.call_address),
+                    None => format!("0x{:x}", c.call_address),
+                }
+            }).collect(),
             xrefs: n.xrefs.clone(),
         }
     }
@@ -1847,6 +1961,12 @@ pub struct CompactApkResourcesData {
     pub dump_dir: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dumped_cnt: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub arsc_strings: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arsc_strings_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arsc_strings_truncated: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1895,6 +2015,9 @@ impl From<&crate::apk::resources::ApkResourcesData> for CompactApkResourcesData 
             extracted,
             dump_dir: r.dump_dir.clone(),
             dumped_cnt: r.dumped_files_count,
+            arsc_strings: r.arsc_strings.clone(),
+            arsc_strings_count: r.arsc_strings_count,
+            arsc_strings_truncated: r.arsc_strings_truncated,
         }
     }
 }
@@ -1918,6 +2041,10 @@ pub struct CompactApkSignatureData {
     pub errors: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub verification_level: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub digest_verified: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1953,6 +2080,8 @@ impl From<&crate::apk::signature::ApkSignatureInfo> for CompactApkSignatureData 
             verified: s.verified,
             errors: s.verification_errors.clone(),
             warnings: s.warnings.clone(),
+            verification_level: s.verification_level.clone(),
+            digest_verified: s.digest_verified_schemes.clone(),
         }
     }
 }
@@ -1993,6 +2122,72 @@ impl From<&crate::apk::container::ApkUnpackSummary> for CompactApkUnpackData {
 impl From<crate::apk::container::ApkUnpackSummary> for CompactApkUnpackData {
     fn from(s: crate::apk::container::ApkUnpackSummary) -> Self {
         Self::from(&s)
+    }
+}
+
+/// Compact Phase-5 unified APK analysis report (drops full manifest/signers,
+/// keeps counts, findings, languages and cross-reference tallies).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CompactApkAnalyzeReport {
+    pub src: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pkg: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ver: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<u32>,
+    pub risk: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub langs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub findings: Vec<crate::apk::analyze::ApkSecurityFinding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dex: Vec<crate::apk::analyze::DexFileSummary>,
+    pub so_count: usize,
+    pub jni_fns: usize,
+    pub jni_native_methods: usize,
+    pub reg_sites: usize,
+    pub jni_xrefs: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub xref_summary: Vec<crate::apk::native_so::JniMethodCrossReference>,
+    pub res_cnt: usize,
+    pub asset_cnt: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<Box<CompactApkSignatureData>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+impl From<&crate::apk::analyze::ApkAnalyzeReport> for CompactApkAnalyzeReport {
+    fn from(r: &crate::apk::analyze::ApkAnalyzeReport) -> Self {
+        // Keep at most 50 cross-references in compact mode.
+        let xref_summary: Vec<_> = r.jni_cross_references.iter().take(50).cloned().collect();
+        Self {
+            src: r.source_type.clone(),
+            pkg: r.package_name.clone(),
+            ver: r.version_name.clone(),
+            code: r.version_code,
+            risk: r.risk_level.clone(),
+            langs: r.languages.iter().map(|l| l.language.clone()).collect(),
+            findings: r.security_findings.clone(),
+            dex: r.dex_files.clone(),
+            so_count: r.native_library_count,
+            jni_fns: r.jni_function_count,
+            jni_native_methods: r.jni_native_method_count,
+            reg_sites: r.register_natives_call_site_count,
+            jni_xrefs: r.jni_cross_references.len(),
+            xref_summary,
+            res_cnt: r.total_resources,
+            asset_cnt: r.total_assets,
+            signature: r.signature.as_ref().map(|s| Box::new(CompactApkSignatureData::from(s))),
+            warnings: r.warnings.clone(),
+        }
+    }
+}
+
+impl From<crate::apk::analyze::ApkAnalyzeReport> for CompactApkAnalyzeReport {
+    fn from(r: crate::apk::analyze::ApkAnalyzeReport) -> Self {
+        Self::from(&r)
     }
 }
 
@@ -2340,6 +2535,9 @@ mod tests {
                     evidence: vec!["Native shared libraries present".to_string()],
                 },
             ],
+            warnings: Vec::new(),
+            total_resources: 0,
+            total_assets: 0,
         };
         let compact = CompactApkInspectData::from(&full);
         assert_eq!(compact.src, "archive");
@@ -2412,6 +2610,8 @@ mod tests {
                 is_import: false,
             }],
             register_natives_detected: false,
+            jni_native_methods: Vec::new(),
+            register_natives_call_sites: Vec::new(),
             xrefs: None,
         };
         let compact = CompactNativeLibraryAnalysis::from(&full);

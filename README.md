@@ -1,6 +1,6 @@
 # rvs — Binary Analysis, Dynamic RE, Debugging & Instrumentation Engine
 
-[![Version](https://img.shields.io/badge/version-v0.5.1-blue.svg)](Cargo.toml)
+[![Version](https://img.shields.io/badge/version-v0.5.2-blue.svg)](Cargo.toml)
 [![Rust](https://img.shields.io/badge/rust-2021_edition-orange.svg)](https://www.rust-lang.org)
 [![Python](https://img.shields.io/badge/python-3.9%2B-blue.svg)](https://www.python.org)
 [![MCP](https://img.shields.io/badge/protocol-MCP_Compliant-purple.svg)](https://modelcontextprotocol.io/)
@@ -145,7 +145,7 @@ OpenCode nests the entry under `mcp.servers` instead of `mcpServers`.
 
 ---
 
-## Tooling Catalog (50 tools)
+## Tooling Catalog (51 tools)
 
 All tools are reachable over MCP JSON-RPC 2.0 stdio and through the `rvs` CLI.
 
@@ -222,6 +222,7 @@ All tools are reachable over MCP JSON-RPC 2.0 stdio and through the `rvs` CLI.
 | `rvs_apk_native` | Native `.so` libraries, JNI exports, dynamic `RegisterNatives`, xrefs. |
 | `rvs_apk_resources` | Inspect and dump resources, ARSC string tables, layouts, assets. |
 | `rvs_apk_signature` | Extract and verify v1 JAR signatures, v2/v3 blocks, X.509 certs. |
+| `rvs_apk_analyze` | Unified report: manifest posture, signature, DEX/native/JNI, frameworks, security findings. |
 
 The APK core parses DEX class data directly from the raw bytes instead of
 materializing every `CodeItem`, caches parsed DEX and native analyses behind

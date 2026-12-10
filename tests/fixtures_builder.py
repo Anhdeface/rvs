@@ -2347,6 +2347,48 @@ def synthesize_apk_signing_block_v2(
     return bytes(block)
 
 
+def compute_apk_v2_content_digest(apk_path: Union[str, Path]) -> bytes:
+    """Compute the real AOSP APK Sig v2 chunked content digest (SHA-256).
+
+    Must be called on the unsigned ZIP (no signing block yet): the signing
+    block will be inserted at the original CD offset, so block_start equals
+    that offset and the EOCD CD-offset field is treated as pointing there.
+    Sections: [0, cd_offset), CD, EOCD(patched). Chunking resets per section;
+    chunk digest = SHA256(0xa5 || u32le(len) || chunk); top digest =
+    SHA256(0x5a || u32le(chunk_count) || concat(chunk digests)).
+    """
+    data = Path(apk_path).read_bytes()
+    eocd_idx = data.rfind(b"PK\x05\x06")
+    if eocd_idx == -1:
+        raise ValueError(f"Target {apk_path} is not a valid ZIP archive (no EOCD found)")
+    cd_size, cd_offset = struct.unpack_from("<II", data, eocd_idx + 12)
+    eocd = bytearray(data[eocd_idx:])
+    eocd[16:20] = struct.pack("<I", cd_offset)
+    sections = [data[:cd_offset], data[cd_offset:cd_offset + cd_size], bytes(eocd)]
+    chunk_digests = []
+    for section in sections:
+        for i in range(0, len(section), 1024 * 1024):
+            chunk = section[i:i + 1024 * 1024]
+            chunk_digests.append(
+                hashlib.sha256(b"\xa5" + struct.pack("<I", len(chunk)) + chunk).digest()
+            )
+    return hashlib.sha256(
+        b"\x5a" + struct.pack("<I", len(chunk_digests)) + b"".join(chunk_digests)
+    ).digest()
+
+
+def extract_signing_block_bytes(apk_path: Union[str, Path]) -> bytes:
+    """Return the raw APK Signing Block bytes inserted before the CD."""
+    data = Path(apk_path).read_bytes()
+    eocd_idx = data.rfind(b"PK\x05\x06")
+    cd_offset = struct.unpack_from("<I", data, eocd_idx + 16)[0]
+    if data[cd_offset - 16:cd_offset] != b"APK Sig Block 42":
+        raise ValueError("No APK Signing Block magic before CD")
+    size_of_block = struct.unpack_from("<Q", data, cd_offset - 24)[0]
+    total = size_of_block + 8
+    return data[cd_offset - total:cd_offset]
+
+
 def inject_apk_signing_block(apk_path: Union[str, Path], block_bytes: bytes) -> None:
     """
     Injects an APK Signing Block immediately before the Central Directory
@@ -2593,9 +2635,15 @@ def create_synthetic_apk(
                 zinfo.compress_type = zipfile.ZIP_DEFLATED
             zf.writestr(zinfo, data)
 
-    # 8. v2 APK Signing Block
+    # 8. v2 APK Signing Block: sign the real AOSP chunked content digest so
+    # cryptographic verification passes. Tampered fixtures deliberately keep
+    # a stale (fake) digest so verification must fail.
     if sign_v2:
-        block = synthesize_apk_signing_block_v2()
+        if tamper_entry is not None:
+            block = synthesize_apk_signing_block_v2()
+        else:
+            real_digest = compute_apk_v2_content_digest(out)
+            block = synthesize_apk_signing_block_v2(apk_digest_sha256=real_digest)
         inject_apk_signing_block(out, block)
 
     return out

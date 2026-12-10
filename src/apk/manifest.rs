@@ -2,6 +2,25 @@ use serde::{Deserialize, Serialize};
 use crate::error::AppError;
 use crate::apk::sanitize::sanitize_identifier;
 
+/// Phase-3: one `<data>` element of an intent-filter (additive; `data_schemes` is kept for compat).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntentDataInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheme: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_pattern: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+}
+
 /// Detailed information about an Android intent-filter.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IntentFilterInfo {
@@ -11,6 +30,8 @@ pub struct IntentFilterInfo {
     pub categories: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub data_schemes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub data: Vec<IntentDataInfo>,
 }
 
 /// Structured representation of an Android component (activity, service, receiver, provider).
@@ -23,6 +44,52 @@ pub struct ManifestComponent {
     pub permission: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub intent_filters: Vec<IntentFilterInfo>,
+    // Phase-3 additive fields (omitted when absent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorities: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_uri_permissions: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_activity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exported_explicit: Option<bool>,
+}
+
+/// Phase-3: detailed permission request/declaration.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionInfo {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_sdk_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protection_level: Option<String>,
+    #[serde(default)]
+    pub sdk23_only: bool,
+    #[serde(default)]
+    pub declared: bool,
+}
+
+/// Phase-3: `<queries>` block.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestQueryInfo {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub packages: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub data_schemes: Vec<String>,
+}
+
+/// Phase-3: `<meta-data>` entry.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MetaDataInfo {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
 }
 
 /// Helper to determine if an Android permission is categorized as dangerous / runtime-prompted.
@@ -96,6 +163,72 @@ pub struct ManifestInfo {
     pub components: Vec<ManifestComponent>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dangerous_permissions: Vec<String>,
+    // ── Phase-3 additive fields (omitted when absent; legacy fields unchanged) ──
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compile_sdk_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_backup: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uses_cleartext_traffic: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_security_config: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extract_native_libs: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_category: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub application_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub application_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub permissions_detailed: Vec<PermissionInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queries: Option<ManifestQueryInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub meta_data: Vec<MetaDataInfo>,
+    /// Derived Phase-3 convenience: unique schemes from all intent-filter data.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deep_link_schemes: Vec<String>,
+}
+
+fn parse_bool_str(s: &str) -> Option<bool> {
+    let v = s.trim();
+    if v.eq_ignore_ascii_case("true") || v == "1" {
+        Some(true)
+    } else if v.eq_ignore_ascii_case("false") || v == "0" {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn collect_deep_link_schemes(components: &[ManifestComponent]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for c in components {
+        for f in &c.intent_filters {
+            for s in &f.data_schemes {
+                if !out.contains(s) {
+                    out.push(s.clone());
+                }
+            }
+            for d in &f.data {
+                if let Some(s) = &d.scheme {
+                    if !out.contains(s) {
+                        out.push(s.clone());
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn push_permission_detailed(list: &mut Vec<PermissionInfo>, info: PermissionInfo) {
+    if !list.iter().any(|p| p.name == info.name && p.sdk23_only == info.sdk23_only && p.declared == info.declared) {
+        list.push(info);
+    }
 }
 
 /// Decode AndroidManifest raw bytes (binary AXML or plain text XML) into readable XML text.
@@ -369,6 +502,22 @@ impl ManifestInfo {
         let mut receivers = Vec::new();
         let mut providers = Vec::new();
         let mut components = Vec::new();
+        // Phase-3 locals
+        let mut compile_sdk_version = None;
+        let mut allow_backup = None;
+        let mut uses_cleartext_traffic = None;
+        let mut network_security_config = None;
+        let mut extract_native_libs = None;
+        let mut app_category = None;
+        let mut application_name = None;
+        let mut application_label = None;
+        let mut permissions_detailed: Vec<PermissionInfo> = Vec::new();
+        let mut queries = ManifestQueryInfo::default();
+        let mut has_queries = false;
+        let mut features: Vec<String> = Vec::new();
+        let mut meta_data: Vec<MetaDataInfo> = Vec::new();
+        let mut in_queries = false;
+        let mut cur_query_action_filter: Option<IntentFilterInfo> = None;
 
         struct CurComp {
             name: String,
@@ -376,6 +525,10 @@ impl ManifestInfo {
             explicit_exported: Option<bool>,
             permission: Option<String>,
             intent_filters: Vec<IntentFilterInfo>,
+            authorities: Option<String>,
+            grant_uri_permissions: Option<bool>,
+            target_activity: Option<String>,
+            enabled: Option<bool>,
         }
 
         let mut cur_component: Option<CurComp> = None;
@@ -411,6 +564,9 @@ impl ManifestInfo {
                             if let Some(vn) = get_attr("versionName") {
                                 version_name = Some(sanitize_identifier(&vn));
                             }
+                            if let Some(cs) = get_attr("compileSdkVersion").and_then(|s| parse_int(&s)) {
+                                compile_sdk_version = Some(cs);
+                            }
                         }
                         b"uses-sdk" => {
                             if let Some(min) = get_attr("minSdkVersion").and_then(|s| parse_int(&s)) {
@@ -427,6 +583,7 @@ impl ManifestInfo {
                                     if is_dangerous_permission(&clean) && !dangerous_permissions.contains(&clean) {
                                         dangerous_permissions.push(clean.clone());
                                     }
+                                    push_permission_detailed(&mut permissions_detailed, PermissionInfo { name: clean.clone(), max_sdk_version: get_attr("maxSdkVersion").and_then(|s| parse_int(&s)), protection_level: get_attr("protectionLevel").map(|s| sanitize_identifier(&s)), sdk23_only: false, declared: false });
                                     permissions.push(clean);
                                 }
                             }
@@ -435,6 +592,13 @@ impl ManifestInfo {
                             if let Some(dbg) = get_attr("debuggable") {
                                 debuggable = dbg.eq_ignore_ascii_case("true") || dbg == "1";
                             }
+                            allow_backup = get_attr("allowBackup").and_then(|s| parse_bool_str(&s)).or(allow_backup);
+                            uses_cleartext_traffic = get_attr("usesCleartextTraffic").and_then(|s| parse_bool_str(&s)).or(uses_cleartext_traffic);
+                            network_security_config = get_attr("networkSecurityConfig").map(|s| sanitize_identifier(&s)).or(network_security_config);
+                            extract_native_libs = get_attr("extractNativeLibs").and_then(|s| parse_bool_str(&s)).or(extract_native_libs);
+                            app_category = get_attr("category").map(|s| sanitize_identifier(&s)).or(app_category);
+                            application_name = get_attr("name").map(|s| sanitize_identifier(&s)).or(application_name);
+                            application_label = get_attr("label").map(|s| sanitize_identifier(&s)).or(application_label);
                         }
                         b"activity" | b"activity-alias" | b"service" | b"receiver" | b"provider" => {
                             let comp_type = match tag_bytes {
@@ -446,6 +610,10 @@ impl ManifestInfo {
                             let name = get_attr("name").map(|n| sanitize_identifier(&n)).unwrap_or_default();
                             let permission = get_attr("permission").map(|p| sanitize_identifier(&p));
                             let explicit_exported = get_attr("exported").map(|v| v.eq_ignore_ascii_case("true") || v == "1");
+                            let authorities_x = get_attr("authorities").map(|s| sanitize_identifier(&s));
+                            let grant_x = get_attr("grantUriPermissions").and_then(|s| parse_bool_str(&s));
+                            let target_x = get_attr("targetActivity").map(|s| sanitize_identifier(&s));
+                            let enabled_x = get_attr("enabled").and_then(|s| parse_bool_str(&s));
 
                             if !name.is_empty() {
                                 match comp_type {
@@ -463,15 +631,30 @@ impl ManifestInfo {
                                 explicit_exported,
                                 permission,
                                 intent_filters: Vec::new(),
+                                authorities: authorities_x,
+                                grant_uri_permissions: grant_x,
+                                target_activity: target_x,
+                                enabled: enabled_x,
                             });
                         }
                         b"intent-filter" => {
-                            if cur_component.is_some() {
+                            if in_queries {
+                                cur_query_action_filter = Some(IntentFilterInfo::default());
+                            } else if cur_component.is_some() {
                                 cur_filter = Some(IntentFilterInfo::default());
                             }
                         }
+                        b"intent" if in_queries => {
+                            cur_query_action_filter = Some(IntentFilterInfo::default());
+                        }
                         b"action" => {
-                            if let Some(ref mut f) = cur_filter {
+                            if in_queries && cur_filter.is_none() {
+                                if let Some(ref mut f) = cur_query_action_filter {
+                                    if let Some(act) = get_attr("name").map(|a| sanitize_identifier(&a)) {
+                                        if !act.is_empty() && !f.actions.contains(&act) { f.actions.push(act); }
+                                    }
+                                }
+                            } else if let Some(ref mut f) = cur_filter {
                                 if let Some(act) = get_attr("name").map(|a| sanitize_identifier(&a)) {
                                     if !act.is_empty() && !f.actions.contains(&act) {
                                         f.actions.push(act);
@@ -489,11 +672,45 @@ impl ManifestInfo {
                             }
                         }
                         b"data" => {
-                            if let Some(ref mut f) = cur_filter {
-                                if let Some(sch) = get_attr("scheme").map(|s| sanitize_identifier(&s)) {
-                                    if !sch.is_empty() && !f.data_schemes.contains(&sch) {
-                                        f.data_schemes.push(sch);
+                            if in_queries && cur_filter.is_none() {
+                                if let Some(ref mut f) = cur_query_action_filter {
+                                    let d = IntentDataInfo { scheme: get_attr("scheme").map(|s| sanitize_identifier(&s)), host: get_attr("host").map(|s| sanitize_identifier(&s)), port: get_attr("port").map(|s| sanitize_identifier(&s)), path: get_attr("path").map(|s| sanitize_identifier(&s)), path_prefix: get_attr("pathPrefix").map(|s| sanitize_identifier(&s)), path_pattern: get_attr("pathPattern").map(|s| sanitize_identifier(&s)), mime_type: get_attr("mimeType").map(|s| sanitize_identifier(&s)) };
+                                    if let Some(sch) = &d.scheme { if !sch.is_empty() && !f.data_schemes.contains(sch) { f.data_schemes.push(sch.clone()); } }
+                                    if d.scheme.is_some() || d.host.is_some() || d.path.is_some() || d.path_prefix.is_some() || d.mime_type.is_some() { f.data.push(d); }
+                                }
+                            } else if let Some(ref mut f) = cur_filter {
+                                let d = IntentDataInfo { scheme: get_attr("scheme").map(|s| sanitize_identifier(&s)), host: get_attr("host").map(|s| sanitize_identifier(&s)), port: get_attr("port").map(|s| sanitize_identifier(&s)), path: get_attr("path").map(|s| sanitize_identifier(&s)), path_prefix: get_attr("pathPrefix").map(|s| sanitize_identifier(&s)), path_pattern: get_attr("pathPattern").map(|s| sanitize_identifier(&s)), mime_type: get_attr("mimeType").map(|s| sanitize_identifier(&s)) };
+                                if let Some(sch) = &d.scheme { if !sch.is_empty() && !f.data_schemes.contains(sch) { f.data_schemes.push(sch.clone()); } }
+                                if d.scheme.is_some() || d.host.is_some() || d.path.is_some() || d.path_prefix.is_some() || d.mime_type.is_some() { f.data.push(d); }
+                            }
+                        }
+                        b"uses-permission-sdk-23" => {
+                            if let Some(name) = get_attr("name") {
+                                let clean = sanitize_identifier(&name);
+                                if !clean.is_empty() {
+                                    push_permission_detailed(&mut permissions_detailed, PermissionInfo { name: clean.clone(), max_sdk_version: get_attr("maxSdkVersion").and_then(|s| parse_int(&s)), protection_level: None, sdk23_only: true, declared: false });
+                                    if !permissions.contains(&clean) {
+                                        if is_dangerous_permission(&clean) && !dangerous_permissions.contains(&clean) { dangerous_permissions.push(clean.clone()); }
+                                        permissions.push(clean);
                                     }
+                                }
+                            }
+                        }
+                        b"uses-feature" => {
+                            if let Some(n) = get_attr("name").map(|s| sanitize_identifier(&s)) {
+                                if !n.is_empty() && !features.contains(&n) { features.push(n); }
+                            }
+                        }
+                        b"queries" => { has_queries = true; in_queries = true; }
+                        b"package" if in_queries => {
+                            if let Some(n) = get_attr("name").map(|s| sanitize_identifier(&s)) {
+                                if !n.is_empty() && !queries.packages.contains(&n) { queries.packages.push(n); }
+                            }
+                        }
+                        b"meta-data" => {
+                            if let Some(n) = get_attr("name").map(|s| sanitize_identifier(&s)) {
+                                if !n.is_empty() && !meta_data.iter().any(|m| m.name == n) {
+                                    meta_data.push(MetaDataInfo { name: n, value: get_attr("value").map(|s| sanitize_identifier(&s)), resource: get_attr("resource").map(|s| sanitize_identifier(&s)) });
                                 }
                             }
                         }
@@ -527,6 +744,9 @@ impl ManifestInfo {
                             if let Some(vn) = get_attr("versionName") {
                                 version_name = Some(sanitize_identifier(&vn));
                             }
+                            if let Some(cs) = get_attr("compileSdkVersion").and_then(|s| parse_int(&s)) {
+                                compile_sdk_version = Some(cs);
+                            }
                         }
                         b"uses-sdk" => {
                             if let Some(min) = get_attr("minSdkVersion").and_then(|s| parse_int(&s)) {
@@ -543,6 +763,7 @@ impl ManifestInfo {
                                     if is_dangerous_permission(&clean) && !dangerous_permissions.contains(&clean) {
                                         dangerous_permissions.push(clean.clone());
                                     }
+                                    push_permission_detailed(&mut permissions_detailed, PermissionInfo { name: clean.clone(), max_sdk_version: get_attr("maxSdkVersion").and_then(|s| parse_int(&s)), protection_level: get_attr("protectionLevel").map(|s| sanitize_identifier(&s)), sdk23_only: false, declared: false });
                                     permissions.push(clean);
                                 }
                             }
@@ -551,6 +772,13 @@ impl ManifestInfo {
                             if let Some(dbg) = get_attr("debuggable") {
                                 debuggable = dbg.eq_ignore_ascii_case("true") || dbg == "1";
                             }
+                            allow_backup = get_attr("allowBackup").and_then(|s| parse_bool_str(&s)).or(allow_backup);
+                            uses_cleartext_traffic = get_attr("usesCleartextTraffic").and_then(|s| parse_bool_str(&s)).or(uses_cleartext_traffic);
+                            network_security_config = get_attr("networkSecurityConfig").map(|s| sanitize_identifier(&s)).or(network_security_config);
+                            extract_native_libs = get_attr("extractNativeLibs").and_then(|s| parse_bool_str(&s)).or(extract_native_libs);
+                            app_category = get_attr("category").map(|s| sanitize_identifier(&s)).or(app_category);
+                            application_name = get_attr("name").map(|s| sanitize_identifier(&s)).or(application_name);
+                            application_label = get_attr("label").map(|s| sanitize_identifier(&s)).or(application_label);
                         }
                         b"activity" | b"activity-alias" | b"service" | b"receiver" | b"provider" => {
                             let comp_type = match tag_bytes {
@@ -562,6 +790,10 @@ impl ManifestInfo {
                             let name = get_attr("name").map(|n| sanitize_identifier(&n)).unwrap_or_default();
                             let permission = get_attr("permission").map(|p| sanitize_identifier(&p));
                             let explicit_exported = get_attr("exported").map(|v| v.eq_ignore_ascii_case("true") || v == "1");
+                            let authorities_x = get_attr("authorities").map(|s| sanitize_identifier(&s));
+                            let grant_x = get_attr("grantUriPermissions").and_then(|s| parse_bool_str(&s));
+                            let target_x = get_attr("targetActivity").map(|s| sanitize_identifier(&s));
+                            let enabled_x = get_attr("enabled").and_then(|s| parse_bool_str(&s));
 
                             if !name.is_empty() {
                                 match comp_type {
@@ -575,13 +807,24 @@ impl ManifestInfo {
                                     name,
                                     component_type: comp_type.to_string(),
                                     exported: explicit_exported.unwrap_or(false),
+                                    exported_explicit: explicit_exported,
                                     permission,
                                     intent_filters: Vec::new(),
+                                    authorities: authorities_x,
+                                    grant_uri_permissions: grant_x,
+                                    target_activity: target_x,
+                                    enabled: enabled_x,
                                 });
                             }
                         }
                         b"action" => {
-                            if let Some(ref mut f) = cur_filter {
+                            if in_queries && cur_filter.is_none() {
+                                if let Some(ref mut f) = cur_query_action_filter {
+                                    if let Some(act) = get_attr("name").map(|a| sanitize_identifier(&a)) {
+                                        if !act.is_empty() && !f.actions.contains(&act) { f.actions.push(act); }
+                                    }
+                                }
+                            } else if let Some(ref mut f) = cur_filter {
                                 if let Some(act) = get_attr("name").map(|a| sanitize_identifier(&a)) {
                                     if !act.is_empty() && !f.actions.contains(&act) {
                                         f.actions.push(act);
@@ -599,11 +842,45 @@ impl ManifestInfo {
                             }
                         }
                         b"data" => {
-                            if let Some(ref mut f) = cur_filter {
-                                if let Some(sch) = get_attr("scheme").map(|s| sanitize_identifier(&s)) {
-                                    if !sch.is_empty() && !f.data_schemes.contains(&sch) {
-                                        f.data_schemes.push(sch);
+                            if in_queries && cur_filter.is_none() {
+                                if let Some(ref mut f) = cur_query_action_filter {
+                                    let d = IntentDataInfo { scheme: get_attr("scheme").map(|s| sanitize_identifier(&s)), host: get_attr("host").map(|s| sanitize_identifier(&s)), port: get_attr("port").map(|s| sanitize_identifier(&s)), path: get_attr("path").map(|s| sanitize_identifier(&s)), path_prefix: get_attr("pathPrefix").map(|s| sanitize_identifier(&s)), path_pattern: get_attr("pathPattern").map(|s| sanitize_identifier(&s)), mime_type: get_attr("mimeType").map(|s| sanitize_identifier(&s)) };
+                                    if let Some(sch) = &d.scheme { if !sch.is_empty() && !f.data_schemes.contains(sch) { f.data_schemes.push(sch.clone()); } }
+                                    if d.scheme.is_some() || d.host.is_some() || d.path.is_some() || d.path_prefix.is_some() || d.mime_type.is_some() { f.data.push(d); }
+                                }
+                            } else if let Some(ref mut f) = cur_filter {
+                                let d = IntentDataInfo { scheme: get_attr("scheme").map(|s| sanitize_identifier(&s)), host: get_attr("host").map(|s| sanitize_identifier(&s)), port: get_attr("port").map(|s| sanitize_identifier(&s)), path: get_attr("path").map(|s| sanitize_identifier(&s)), path_prefix: get_attr("pathPrefix").map(|s| sanitize_identifier(&s)), path_pattern: get_attr("pathPattern").map(|s| sanitize_identifier(&s)), mime_type: get_attr("mimeType").map(|s| sanitize_identifier(&s)) };
+                                if let Some(sch) = &d.scheme { if !sch.is_empty() && !f.data_schemes.contains(sch) { f.data_schemes.push(sch.clone()); } }
+                                if d.scheme.is_some() || d.host.is_some() || d.path.is_some() || d.path_prefix.is_some() || d.mime_type.is_some() { f.data.push(d); }
+                            }
+                        }
+                        b"uses-permission-sdk-23" => {
+                            if let Some(name) = get_attr("name") {
+                                let clean = sanitize_identifier(&name);
+                                if !clean.is_empty() {
+                                    push_permission_detailed(&mut permissions_detailed, PermissionInfo { name: clean.clone(), max_sdk_version: get_attr("maxSdkVersion").and_then(|s| parse_int(&s)), protection_level: None, sdk23_only: true, declared: false });
+                                    if !permissions.contains(&clean) {
+                                        if is_dangerous_permission(&clean) && !dangerous_permissions.contains(&clean) { dangerous_permissions.push(clean.clone()); }
+                                        permissions.push(clean);
                                     }
+                                }
+                            }
+                        }
+                        b"uses-feature" => {
+                            if let Some(n) = get_attr("name").map(|s| sanitize_identifier(&s)) {
+                                if !n.is_empty() && !features.contains(&n) { features.push(n); }
+                            }
+                        }
+                        b"queries" => { has_queries = true; in_queries = true; }
+                        b"package" if in_queries => {
+                            if let Some(n) = get_attr("name").map(|s| sanitize_identifier(&s)) {
+                                if !n.is_empty() && !queries.packages.contains(&n) { queries.packages.push(n); }
+                            }
+                        }
+                        b"meta-data" => {
+                            if let Some(n) = get_attr("name").map(|s| sanitize_identifier(&s)) {
+                                if !n.is_empty() && !meta_data.iter().any(|m| m.name == n) {
+                                    meta_data.push(MetaDataInfo { name: n, value: get_attr("value").map(|s| sanitize_identifier(&s)), resource: get_attr("resource").map(|s| sanitize_identifier(&s)) });
                                 }
                             }
                         }
@@ -613,7 +890,14 @@ impl ManifestInfo {
                 Ok(quick_xml::events::Event::End(e)) => {
                     let local_tag = e.name().local_name();
                     let tag_bytes = local_tag.as_ref();
-                    if tag_bytes == b"intent-filter" {
+                    if tag_bytes == b"queries" {
+                        in_queries = false;
+                    } else if (tag_bytes == b"intent-filter" || tag_bytes == b"intent") && in_queries {
+                        if let Some(f) = cur_query_action_filter.take() {
+                            for a in f.actions { if !queries.actions.contains(&a) { queries.actions.push(a); } }
+                            for s in f.data_schemes { if !queries.data_schemes.contains(&s) { queries.data_schemes.push(s); } }
+                        }
+                    } else if tag_bytes == b"intent-filter" {
                         if let (Some(ref mut comp), Some(f)) = (&mut cur_component, cur_filter.take()) {
                             comp.intent_filters.push(f);
                         }
@@ -625,8 +909,13 @@ impl ManifestInfo {
                                     name: c.name,
                                     component_type: c.component_type,
                                     exported,
+                                    exported_explicit: c.explicit_exported,
                                     permission: c.permission,
                                     intent_filters: c.intent_filters,
+                                    authorities: c.authorities,
+                                    grant_uri_permissions: c.grant_uri_permissions,
+                                    target_activity: c.target_activity,
+                                    enabled: c.enabled,
                                 });
                             }
                         }
@@ -641,6 +930,7 @@ impl ManifestInfo {
             buf.clear();
         }
 
+        let deep_link_schemes = collect_deep_link_schemes(&components);
         Ok(ManifestInfo {
             package_name,
             version_code,
@@ -656,6 +946,19 @@ impl ManifestInfo {
             raw_xml: None,
             components,
             dangerous_permissions,
+            compile_sdk_version,
+            allow_backup,
+            uses_cleartext_traffic,
+            network_security_config,
+            extract_native_libs,
+            app_category,
+            application_name,
+            application_label,
+            permissions_detailed,
+            queries: if has_queries { Some(queries) } else { None },
+            features,
+            meta_data,
+            deep_link_schemes,
         })
     }
 
@@ -681,6 +984,21 @@ impl ManifestInfo {
         let mut receivers = Vec::new();
         let mut providers = Vec::new();
         let mut components = Vec::new();
+        let mut compile_sdk_version = find_attr(root, "compileSdkVersion")
+            .and_then(|a| a.as_int().map(|v| v as u32).or_else(|| parse_int(&a.value)));
+        let _ = &mut compile_sdk_version;
+        let mut allow_backup: Option<bool> = None;
+        let mut uses_cleartext_traffic: Option<bool> = None;
+        let mut network_security_config: Option<String> = None;
+        let mut extract_native_libs: Option<bool> = None;
+        let mut app_category: Option<String> = None;
+        let mut application_name: Option<String> = None;
+        let mut application_label: Option<String> = None;
+        let mut permissions_detailed: Vec<PermissionInfo> = Vec::new();
+        let mut queries = ManifestQueryInfo::default();
+        let mut has_queries = false;
+        let mut features: Vec<String> = Vec::new();
+        let mut meta_data: Vec<MetaDataInfo> = Vec::new();
 
         // Traverse elements
         for child in &root.children {
@@ -697,21 +1015,83 @@ impl ManifestInfo {
                         target_sdk_version = Some(target);
                     }
                 }
-                "uses-permission" | "permission" => {
+                "uses-permission" | "uses-permission-sdk-23" | "permission" => {
+                    let sdk23 = child.name == "uses-permission-sdk-23";
+                    let declared = child.name == "permission";
                     if let Some(name) = find_attr(child, "name").map(|a| sanitize_identifier(a.value.trim())) {
-                        if !name.is_empty() && !permissions.contains(&name) {
-                            if is_dangerous_permission(&name) && !dangerous_permissions.contains(&name) {
-                                dangerous_permissions.push(name.clone());
+                        if !name.is_empty() {
+                            push_permission_detailed(&mut permissions_detailed, PermissionInfo {
+                                name: name.clone(),
+                                max_sdk_version: find_attr(child, "maxSdkVersion").and_then(|a| a.as_int().map(|v| v as u32).or_else(|| parse_int(&a.value))),
+                                protection_level: find_attr(child, "protectionLevel").map(|a| sanitize_identifier(a.value.trim())),
+                                sdk23_only: sdk23,
+                                declared,
+                            });
+                            if !permissions.contains(&name) {
+                                if is_dangerous_permission(&name) && !dangerous_permissions.contains(&name) {
+                                    dangerous_permissions.push(name.clone());
+                                }
+                                permissions.push(name);
                             }
-                            permissions.push(name);
+                        }
+                    }
+                }
+                "uses-feature" => {
+                    if let Some(n) = find_attr(child, "name").map(|a| sanitize_identifier(a.value.trim())) {
+                        if !n.is_empty() && !features.contains(&n) { features.push(n); }
+                    }
+                }
+                "queries" => {
+                    has_queries = true;
+                    for q in &child.children {
+                        match q.name.as_str() {
+                            "package" => {
+                                if let Some(n) = find_attr(q, "name").map(|a| sanitize_identifier(a.value.trim())) {
+                                    if !n.is_empty() && !queries.packages.contains(&n) { queries.packages.push(n); }
+                                }
+                            }
+                            "intent" => {
+                                for sub in &q.children {
+                                    match sub.name.as_str() {
+                                        "action" => {
+                                            if let Some(n) = find_attr(sub, "name").map(|a| sanitize_identifier(a.value.trim())) {
+                                                if !n.is_empty() && !queries.actions.contains(&n) { queries.actions.push(n); }
+                                            }
+                                        }
+                                        "data" => {
+                                            if let Some(n) = find_attr(sub, "scheme").map(|a| sanitize_identifier(a.value.trim())) {
+                                                if !n.is_empty() && !queries.data_schemes.contains(&n) { queries.data_schemes.push(n); }
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
                     }
                 }
                 "application" => {
                     if let Some(dbg) = find_attr(child, "debuggable")
-                        .and_then(|a| a.as_bool().or_else(|| a.value.trim().parse::<bool>().ok()))
+                        .and_then(|a| a.as_bool().or_else(|| a.value.trim().parse::<bool>().ok()).or_else(|| parse_bool_str(&a.value)))
                     {
                         debuggable = dbg;
+                    }
+                    allow_backup = find_attr(child, "allowBackup").and_then(|a| a.as_bool().or_else(|| parse_bool_str(&a.value)));
+                    uses_cleartext_traffic = find_attr(child, "usesCleartextTraffic").and_then(|a| a.as_bool().or_else(|| parse_bool_str(&a.value)));
+                    network_security_config = find_attr(child, "networkSecurityConfig").map(|a| sanitize_identifier(a.value.trim()));
+                    extract_native_libs = find_attr(child, "extractNativeLibs").and_then(|a| a.as_bool().or_else(|| parse_bool_str(&a.value)));
+                    app_category = find_attr(child, "category").map(|a| sanitize_identifier(a.value.trim())).or_else(|| find_attr(child, "appCategory").map(|a| sanitize_identifier(a.value.trim())));
+                    application_name = find_attr(child, "name").map(|a| sanitize_identifier(a.value.trim()));
+                    application_label = find_attr(child, "label").map(|a| sanitize_identifier(a.value.trim()));
+                    for mc in &child.children {
+                        if mc.name == "meta-data" {
+                            if let Some(n) = find_attr(mc, "name").map(|a| sanitize_identifier(a.value.trim())) {
+                                if !n.is_empty() && !meta_data.iter().any(|m| m.name == n) {
+                                    meta_data.push(MetaDataInfo { name: n, value: find_attr(mc, "value").map(|a| sanitize_identifier(a.value.trim())), resource: find_attr(mc, "resource").map(|a| sanitize_identifier(a.value.trim())) });
+                                }
+                            }
+                        }
                     }
 
                     for app_child in &child.children {
@@ -746,12 +1126,27 @@ impl ManifestInfo {
                                     })
                                 });
 
+                                let authorities = find_attr(app_child, "authorities").map(|a| sanitize_identifier(a.value.trim()));
+                                let grant_uri_permissions = find_attr(app_child, "grantUriPermissions").and_then(|a| a.as_bool().or_else(|| parse_bool_str(&a.value)));
+                                let target_activity = find_attr(app_child, "targetActivity").map(|a| sanitize_identifier(a.value.trim()));
+                                let enabled = find_attr(app_child, "enabled").and_then(|a| a.as_bool().or_else(|| parse_bool_str(&a.value)));
+                                // component-level meta-data (activity etc.)
+                                for mc in &app_child.children {
+                                    if mc.name == "meta-data" {
+                                        if let Some(n) = find_attr(mc, "name").map(|a| sanitize_identifier(a.value.trim())) {
+                                            if !n.is_empty() && !meta_data.iter().any(|m| m.name == n) {
+                                                meta_data.push(MetaDataInfo { name: n, value: find_attr(mc, "value").map(|a| sanitize_identifier(a.value.trim())), resource: find_attr(mc, "resource").map(|a| sanitize_identifier(a.value.trim())) });
+                                            }
+                                        }
+                                    }
+                                }
                                 let mut intent_filters = Vec::new();
                                 for filter_child in &app_child.children {
                                     if filter_child.name == "intent-filter" {
                                         let mut actions = Vec::new();
                                         let mut categories = Vec::new();
                                         let mut data_schemes = Vec::new();
+                                        let mut data_infos: Vec<IntentDataInfo> = Vec::new();
 
                                         for sub in &filter_child.children {
                                             match sub.name.as_str() {
@@ -770,11 +1165,19 @@ impl ManifestInfo {
                                                     }
                                                 }
                                                 "data" => {
-                                                    if let Some(sch) = find_attr(sub, "scheme").map(|a| sanitize_identifier(a.value.trim())) {
-                                                        if !sch.is_empty() && !data_schemes.contains(&sch) {
-                                                            data_schemes.push(sch);
-                                                        }
+                                                    let d = IntentDataInfo {
+                                                        scheme: find_attr(sub, "scheme").map(|a| sanitize_identifier(a.value.trim())),
+                                                        host: find_attr(sub, "host").map(|a| sanitize_identifier(a.value.trim())),
+                                                        port: find_attr(sub, "port").map(|a| sanitize_identifier(a.value.trim())),
+                                                        path: find_attr(sub, "path").map(|a| sanitize_identifier(a.value.trim())),
+                                                        path_prefix: find_attr(sub, "pathPrefix").map(|a| sanitize_identifier(a.value.trim())),
+                                                        path_pattern: find_attr(sub, "pathPattern").map(|a| sanitize_identifier(a.value.trim())),
+                                                        mime_type: find_attr(sub, "mimeType").map(|a| sanitize_identifier(a.value.trim())),
+                                                    };
+                                                    if let Some(sch) = &d.scheme {
+                                                        if !sch.is_empty() && !data_schemes.contains(sch) { data_schemes.push(sch.clone()); }
                                                     }
+                                                    if d.scheme.is_some() || d.host.is_some() || d.path.is_some() || d.path_prefix.is_some() || d.mime_type.is_some() { data_infos.push(d); }
                                                 }
                                                 _ => {}
                                             }
@@ -783,6 +1186,7 @@ impl ManifestInfo {
                                             actions,
                                             categories,
                                             data_schemes,
+                                            data: data_infos,
                                         });
                                     }
                                 }
@@ -792,8 +1196,13 @@ impl ManifestInfo {
                                     name,
                                     component_type: comp_type.to_string(),
                                     exported,
+                                    exported_explicit: explicit_exported,
                                     permission,
                                     intent_filters,
+                                    authorities,
+                                    grant_uri_permissions,
+                                    target_activity,
+                                    enabled,
                                 });
                             }
                         }
@@ -803,6 +1212,7 @@ impl ManifestInfo {
             }
         }
 
+        let deep_link_schemes = collect_deep_link_schemes(&components);
         Ok(ManifestInfo {
             package_name,
             version_code,
@@ -818,6 +1228,19 @@ impl ManifestInfo {
             raw_xml: None,
             components,
             dangerous_permissions,
+            compile_sdk_version,
+            allow_backup,
+            uses_cleartext_traffic,
+            network_security_config,
+            extract_native_libs,
+            app_category,
+            application_name,
+            application_label,
+            permissions_detailed,
+            queries: if has_queries { Some(queries) } else { None },
+            features,
+            meta_data,
+            deep_link_schemes,
         })
     }
 }
@@ -1005,6 +1428,51 @@ mod tests {
     #[test]
     fn test_decode_raw_manifest_empty() {
         assert!(decode_raw_manifest(&[]).is_err());
+    }
+
+    #[test]
+    fn test_parse_phase3_security_fields() {
+        let xml = r#"<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.p3" android:versionCode="1" android:compileSdkVersion="34">
+        <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="34"/>
+        <uses-permission android:name="android.permission.CAMERA" android:maxSdkVersion="32"/>
+        <uses-permission-sdk-23 android:name="android.permission.ACCESS_FINE_LOCATION"/>
+        <uses-feature android:name="android.hardware.camera"/>
+        <queries><package android:name="com.other.app"/><intent><action android:name="android.intent.action.VIEW"/><data android:scheme="https"/></intent></queries>
+        <application android:allowBackup="false" android:usesCleartextTraffic="true" android:networkSecurityConfig="@xml/net" android:extractNativeLibs="true" android:category="appCategoryGame">
+          <meta-data android:name="api_key" android:value="abc"/>
+          <activity android:name=".Main" android:exported="true">
+            <intent-filter><action android:name="android.intent.action.VIEW"/><category android:name="android.intent.category.BROWSABLE"/><data android:scheme="myapp" android:host="example.com" android:pathPrefix="/deep" android:mimeType="text/html"/></intent-filter>
+          </activity>
+          <provider android:name=".Prov" android:authorities="com.example.prov" android:grantUriPermissions="true"/>
+          <activity-alias android:name=".Alias" android:targetActivity=".Main"/>
+        </application></manifest>"#;
+        let info = ManifestInfo::from_xml_str(xml).unwrap();
+        assert_eq!(info.compile_sdk_version, Some(34));
+        assert_eq!(info.allow_backup, Some(false));
+        assert_eq!(info.uses_cleartext_traffic, Some(true));
+        assert_eq!(info.network_security_config.as_deref(), Some("@xml/net"));
+        assert_eq!(info.extract_native_libs, Some(true));
+        assert!(info.features.contains(&"android.hardware.camera".to_string()));
+        assert!(info.permissions_detailed.iter().any(|p| p.name=="android.permission.CAMERA" && p.max_sdk_version==Some(32)));
+        assert!(info.permissions_detailed.iter().any(|p| p.sdk23_only && p.name.contains("ACCESS_FINE_LOCATION")));
+        let q = info.queries.expect("queries");
+        assert_eq!(q.packages, vec!["com.other.app".to_string()]);
+        assert!(q.actions.iter().any(|a| a.contains("VIEW")));
+        assert_eq!(q.data_schemes, vec!["https".to_string()]);
+        assert!(info.meta_data.iter().any(|m| m.name=="api_key"));
+        let main = info.components.iter().find(|c| c.name==".Main").unwrap();
+        let d = &main.intent_filters[0].data[0];
+        assert_eq!(d.scheme.as_deref(), Some("myapp"));
+        assert_eq!(d.host.as_deref(), Some("example.com"));
+        assert_eq!(d.path_prefix.as_deref(), Some("/deep"));
+        assert_eq!(d.mime_type.as_deref(), Some("text/html"));
+        assert_eq!(main.intent_filters[0].data_schemes, vec!["myapp".to_string()]);
+        assert!(info.deep_link_schemes.contains(&"myapp".to_string()));
+        let prov = info.components.iter().find(|c| c.name==".Prov").unwrap();
+        assert_eq!(prov.authorities.as_deref(), Some("com.example.prov"));
+        assert_eq!(prov.grant_uri_permissions, Some(true));
+        let alias = info.components.iter().find(|c| c.name==".Alias").unwrap();
+        assert_eq!(alias.target_activity.as_deref(), Some(".Main"));
     }
 
     #[test]
